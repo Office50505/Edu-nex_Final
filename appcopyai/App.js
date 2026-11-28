@@ -6964,6 +6964,13 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
     const applyPolicy = (allowed) => {
       operations = operations.catch(() => {}).then(() => {
         if (!active) return;
+        if (Platform.OS === "ios") {
+          // The iOS screenshot guard secures the complete UIWindow. AVPlayer
+          // can keep playing audio while its video surface becomes invisible
+          // in that hierarchy, so protect only the app-switcher snapshot.
+          return ScreenCapture.allowScreenCaptureAsync(PROTECTED_VIDEO_CAPTURE_KEY)
+            .then(() => ScreenCapture.enableAppSwitcherProtectionAsync(0.95));
+        }
         return allowed
           ? ScreenCapture.allowScreenCaptureAsync(PROTECTED_VIDEO_CAPTURE_KEY)
           : ScreenCapture.preventScreenCaptureAsync(PROTECTED_VIDEO_CAPTURE_KEY);
@@ -6996,7 +7003,13 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
       active = false;
       clearInterval(timer);
       subscription.remove();
-      operations.catch(() => {}).then(() => ScreenCapture.allowScreenCaptureAsync(PROTECTED_VIDEO_CAPTURE_KEY)).catch(() => {});
+      operations.catch(() => {}).then(() => {
+        if (Platform.OS === "ios") {
+          return ScreenCapture.disableAppSwitcherProtectionAsync()
+            .then(() => ScreenCapture.allowScreenCaptureAsync(PROTECTED_VIDEO_CAPTURE_KEY));
+        }
+        return ScreenCapture.allowScreenCaptureAsync(PROTECTED_VIDEO_CAPTURE_KEY);
+      }).catch(() => {});
     };
   }, []);
 

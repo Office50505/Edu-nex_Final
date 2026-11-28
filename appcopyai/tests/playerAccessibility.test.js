@@ -20,6 +20,7 @@ function find(node, predicate) {
 }
 
 const render = find(reels, n => n.type === 'JSXAttribute' && n.name.name === 'renderItem').value.expression;
+const reelsCode = slice(reels);
 const renderCode = babel.transformSync(`this.renderCell = ${slice(render)};`, {
   babelrc: false, configFile: false, plugins: [require.resolve('@babel/plugin-transform-react-jsx')],
 }).code;
@@ -118,4 +119,15 @@ test('leaving a video closes its settings so returning cannot reopen an old pane
     assert.equal(settings, expected);
   }
   assert.equal(settings, false);
+});
+
+test('iOS protects the app-switcher snapshot without hiding the live video surface', () => {
+  assert.match(
+    reelsCode,
+    /Platform\.OS === "ios"[\s\S]*allowScreenCaptureAsync\(PROTECTED_VIDEO_CAPTURE_KEY\)[\s\S]*enableAppSwitcherProtectionAsync\(0\.95\)/,
+  );
+  assert.match(
+    reelsCode,
+    /disableAppSwitcherProtectionAsync\(\)[\s\S]*allowScreenCaptureAsync\(PROTECTED_VIDEO_CAPTURE_KEY\)/,
+  );
 });
