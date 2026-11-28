@@ -8,6 +8,15 @@ copied from a developer machine.
 - Stable PM2 path: `/home/ubuntu/skillomate_backend`
 - EC2 deployment command: `/home/ubuntu/bin/deploy-skillomate.sh`
 - Local command, from any checkout: `bash deployment/deploy-skillomate-production.sh`.
+- AWS profile: the local orchestrator defaults to `skillomate-prod`; override it
+  with `SKILLOMATE_AWS_PROFILE=profile-name` when needed.
+- For a backend fix that must reuse the existing web/mobile builds:
+  `bash deployment/deploy-skillomate-production.sh --backend-only`.
+  This mode skips frontend and marketing dependency installation and builds,
+  including during automatic rollback. It retains the same pinned Git commit,
+  SSM validation, locks, backend dependency installation, rolling health checks,
+  and rollback checks. It does not publish any frontend or mobile artifact.
+  The per-instance deployer also accepts `--backend-only [full-git-sha]`.
 - Repository orchestrator: `deployment/deploy-skillomate-production.sh`.
   It discovers the current healthy `InService` instances in
   `skillomate-backend-asg` in `ap-south-1`, sorts their instance IDs, and
@@ -34,14 +43,19 @@ commit to contain the tracked SSM bootstrap so rollback can remain in SSM mode.
 The EC2 script refuses
 dirty worktrees and Git commits that track local configuration files. It
 fetches GitHub without requiring a local `.env` file,
-deploys the pinned commit only while it still equals `origin/main`, installs and
-builds the web frontend, and runs backend `npm ci --omit=dev`. It runs
-`node ssm-bootstrap.js --check` before changing the working tree and again
-before changing PM2, against the 73 SecureStrings under
-`/skillomate/prod/` in `ap-south-1`. A failed preflight check leaves the
-working tree and PM2 untouched. A failed check after switching commits restores
-the previous commit and dependencies without restarting that backend; the
-rolling deployment stops and later EC2 instances are untouched.
+deploys the pinned commit even if `origin/main` advances during rollout, installs and
+builds the web frontend, installs the independent `marketing-web` Next.js app
+from its own lockfile before the delegated marketing build, and runs backend
+`npm ci --omit=dev`. It checks out the pinned target commit, then runs that
+target commit's `node ssm-bootstrap.js --check` before dependency installation,
+frontend build, or PM2 changes, and checks SSM again before changing PM2. The
+check validates the required named `String` and `SecureString` parameters under
+`/skillomate/prod/` in `ap-south-1`. A failed target SSM check restores the
+previous commit and dependencies without restarting that backend; the rolling
+deployment stops and later EC2 instances are untouched.
+Frontend installation and build steps apply to the default full deployment;
+`--backend-only` records `scope=backend-only` in the deployment logs and skips
+those steps.
 
 The `skillomate_backend` PM2 process runs `ssm-bootstrap.js` with explicit
 `NODE_ENV=production` and `SKILLOMATE_CONFIG_SOURCE=ssm`. If PM2 still points to
@@ -118,3 +132,32 @@ cache, and Vite-hashed or explicitly versioned assets a one-year immutable
 cache. It then invalidates the CloudFront distribution so updated route shells
 are available immediately. Use `--skip-build` only when `edunex-f/dist` already
 contains the exact production build to upload.
+
+## Payment readiness after the October 2026 checkout update
+
+Marketing checkout uses the server's monthly PhonePe AutoPay contract. It requires
+an explicit recurring-payment consent and blocks OTP/payment submission while
+checkout configuration is unavailable. It no longer sends `paymentType: one_time`.
+
+For an isolated sandbox environment, provision the dedicated
+`PHONEPE_AUTOPAY_MERCHANT_ID`, `PHONEPE_AUTOPAY_CLIENT_ID`,
+`PHONEPE_AUTOPAY_CLIENT_SECRET`, client version, public HTTPS callback/redirect
+URLs, and webhook authentication through the deployment's secret configuration.
+Do not assume legacy PhonePe credentials are approved for AutoPay. Use
+`PHONEPE_AUTOPAY_MODE=sandbox` and the official pre-production API origin. Keep
+`PHONEPE_AUTOPAY_LIVE_RECURRING_ENABLED=false` and
+`PHONEPE_AUTOPAY_LIVE_TEST_ENABLED=false` while testing. Sandbox switches alone do
+not establish provider readiness or authorize any customer mandate.
+
+Set `NEXT_PUBLIC_API_BASE_URL` to the deployed API origin before building marketing
+for a nonstandard hostname. Local development on localhost/127.0.0.1 uses API port
+3000; backend CORS permits marketing port 3001 only in development. Production
+origins must remain explicitly configured. Provision a reachable `REDIS_URL` and
+verify `/api/ready` returns HTTP 200 with MongoDB and Redis connected. The local
+loopback Redis URL is not a production configuration.
+
+Before enabling live checkout, verify a real sandbox mandate approval, signed
+webhook processing, server-verified access activation, renewal, cancellation,
+pending/failure states, and duplicate-event handling. Browser API fixtures and
+unit tests do not replace provider testing. Google Play billing separately needs
+the registered Android package and a license tester signed into Play Store.

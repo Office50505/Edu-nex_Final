@@ -1,9 +1,6 @@
 const express = require('express');
 const Course = require('../models/Course');
 const CourseProgress = require('../models/CourseProgress');
-const Subscription = require('../models/Subscription');
-const AppleSubscription = require('../models/AppleSubscription');
-const GooglePlaySubscription = require('../models/GooglePlaySubscription');
 const User = require('../models/User');
 const Wishlist = require('../models/Wishlist');
 const { protectAdmin } = require('../middleware/adminAuth');
@@ -21,6 +18,7 @@ const {
   mostWatchedVideo,
   objectId,
   progressForUser,
+  learningStatsForUser,
   publicPlayableVideoInfo,
   serializeCertificate,
   serializeCourse,
@@ -33,13 +31,11 @@ const { deleteProfileImage, uploadProfileImage } = require('../services/profileI
 const { createDownloadGrantService, normalizeGuid } = require('../services/downloadGrantService');
 const { pipeDownloadBody } = require('../services/downloadStream');
 const { sensitiveRateLimit } = require('../middleware/sensitiveRateLimit');
-const { getCacheBackend, getJsonCache, setJsonCache } = require('../services/cacheService');
+const { loadAccountEntitlement, publicAccountEntitlement } = require('../services/accountEntitlement');
 
 const router = express.Router();
 const { handleTutorChat } = require('./ai');
 const downloadGrants = createDownloadGrantService();
-const PUBLIC_READ_CACHE_NAMESPACE = 'public-read';
-const TOP_COURSES_CACHE_TTL_SECONDS = 60;
 
 function asyncHandler(handler) {
   return async (req, res) => {
@@ -64,10 +60,10 @@ router.get(
   requireCompatibleAuth({ userIdNames: ['id', 'userId'] }),
   asyncHandler(async (req, res) => {
     requireSameUser(req, req.params.id);
-
+    const entitlement = publicAccountEntitlement(await loadAccountEntitlement(req.compatUser));
     res.json({
       valid: true,
-      user: publicUser(req.compatUser),
+      user: { ...publicUser(req.compatUser), ...entitlement },
       wishlist: await wishlistForUser(req.compatUser),
     });
   })
@@ -78,23 +74,12 @@ router.get(
   requireCompatibleAuth({ userIdNames: ['id', 'userId'] }),
   asyncHandler(async (req, res) => {
     requireSameUser(req, req.params.id);
-    const [subscription, appleSubscription, googlePlaySubscription] = await Promise.all([
-      Subscription.findOne({ user: req.compatUser._id }).lean(),
-      AppleSubscription.findOne({ user: req.compatUser._id }).lean(),
-      GooglePlaySubscription.findOne({ user: req.compatUser._id }).lean(),
-    ]);
-    const access = require('../services/subscriptionAccess')
-      .resolveAllSubscriptionAccess(subscription, appleSubscription, googlePlaySubscription, req.compatUser);
-    const status = access.active ? 'active' : (subscription?.status || req.compatUser.subscriptionStatus || 'none');
+    const result = await loadAccountEntitlement(req.compatUser);
+    const entitlement = publicAccountEntitlement(result);
+    const { subscription } = result;
 
     res.json({
-      subscriptionStatus: status,
-      entitlementState: access.entitlementState,
-      entitlementActive: access.active,
-      entitlementSource: access.source,
-      serverNow: new Date(),
-      subscriptionDocStatus: subscription?.status || null,
-      subscriptionExpiry: access.expiresAt || null,
+      ...entitlement,
       trialExpiresAt: subscription?.trialExpiresAt || null,
       currentPeriodEnd: subscription?.currentPeriodEnd || null,
       nextBillingAt: subscription?.nextBillingAt || null,
@@ -149,6 +134,15 @@ router.post(
       wishlist: wishlist.courses.map(String),
       courses: wishlist.courses,
     });
+  })
+);
+
+router.get(
+  '/user/:id/learning-stats',
+  requireCompatibleAuth({ userIdNames: ['id', 'userId'] }),
+  asyncHandler(async (req, res) => {
+    requireSameUser(req, req.params.id);
+    res.json(await learningStatsForUser(req.params.id));
   })
 );
 
@@ -218,16 +212,7 @@ router.get(
   '/courses/top',
   asyncHandler(async (req, res) => {
     const limit = Math.min(Math.max(Number(req.query.limit || 6), 1), 24);
-    const cacheKey = `courses:top:v2:${limit}`;
-    const cached = await getJsonCache(PUBLIC_READ_CACHE_NAMESPACE, cacheKey);
-    res.set('Cache-Control', 'public, max-age=60, stale-while-revalidate=300');
-    res.set('X-Public-Read-Cache', cached ? 'hit' : 'miss');
-    res.set('X-Cache-Backend', getCacheBackend());
-    if (cached) return res.json(cached);
-
-    const courses = await topCourses(limit);
-    await setJsonCache(PUBLIC_READ_CACHE_NAMESPACE, cacheKey, courses, TOP_COURSES_CACHE_TTL_SECONDS);
-    res.json(courses);
+    res.json(await topCourses(limit));
   })
 );
 
@@ -242,6 +227,15 @@ router.get(
     res.json(await mostWatchedVideo());
   })
 );
+
+// Public lessons contain no account data and need no identity or session.
+router.get('/public/courses/:id/videos', asyncHandler(async (req, res) => {
+  const course = await getCourse(req.params.id, require('../services/publicCourseAccess').publicCourseProjection);
+  if (course.status !== 'published') return res.status(404).json({ error: 'Published course not found' });
+  res.set('Cache-Control', 'no-store');
+  res.json({ courseTitle: course.title, publicAccessPolicy: 'explicit-free-v1',
+    videos: require('../services/publicCourseAccess').publicCourseVideos(course, publicPlayableVideoInfo) });
+}));
 
 router.get(
   '/courses/:id/videos',
@@ -476,7 +470,7 @@ router.get(
 
 router.post(
   '/course-ai/chat',
-  requireCompatibleAuth({ userProjection: '+activeSessionId +activeSessions +aiConsentGranted +aiConsentPolicyVersion +aiConsentProviderVersion +aiConsentDecidedAt' }),
+  requireCompatibleAuth({ userProjection: '+activeSessionId +activeSessions' }),
   asyncHandler(async (req, res) => {
     const { userId, question } = req.body;
     if (!userId || typeof question !== 'string' || !question.trim()) {

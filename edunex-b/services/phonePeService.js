@@ -21,12 +21,18 @@ const webhookUsername = envValue('PHONEPE_WEBHOOK_USERNAME');
 const webhookPassword = envValue('PHONEPE_WEBHOOK_PASSWORD');
 const trialAmountPaise = Number(process.env.TRIAL_AMOUNT_PAISE || 100);
 const subscriptionAmountPaise = Number(process.env.SUBSCRIPTION_AMOUNT_PAISE || 50000);
+const oneTimeAmountPaise = 49900;
+const oneTimeChargeAmountPaise = Number(process.env.PHONEPE_ONE_TIME_CHARGE_AMOUNT_PAISE || 100);
+const oneTimeAccessDays = 30;
 
 let cachedToken = null;
 let tokenExpiresAt = 0;
 
 function generateMerchantTransactionId(userId) {
-  return `EDUNEX_${userId}_${Date.now()}`;
+  const userDigest = crypto.createHash('sha1').update(String(userId || '')).digest('hex').slice(0, 8).toUpperCase();
+  const timePart = Date.now().toString(36).toUpperCase();
+  const randomPart = crypto.randomBytes(3).toString('hex').toUpperCase();
+  return `EDX${timePart}${userDigest}${randomPart}`.slice(0, 35);
 }
 
 function generateMerchantSubscriptionId(userId) {
@@ -44,6 +50,13 @@ function normalizePaymentInstrument(instrument) {
 function getPaymentInstrumentFromStatus(data) {
   const paymentDetail = data.paymentDetails?.[0] || data.paymentDetail?.[0] || data.paymentInstrument;
   return normalizePaymentInstrument(paymentDetail?.paymentMode || paymentDetail?.instrument || paymentDetail);
+}
+
+function preserveCheckoutTokenQuery(redirect) {
+  if (!redirect) return redirect;
+  return String(redirect).replace(/([?&](?:token|sltTkn)=)([^&#]*)/g, (_match, prefix, value) => {
+    return `${prefix}${String(value).replace(/\+/g, '%2B')}`;
+  });
 }
 
 async function readJson(response) {
@@ -136,7 +149,6 @@ async function createTrialPaymentRequest(userId) {
       Accept: 'application/json',
       'Content-Type': 'application/json',
       Authorization: `O-Bearer ${accessToken}`,
-      'X-MERCHANT-ID': merchantId,
     },
     body: JSON.stringify(payload),
   });
@@ -148,7 +160,7 @@ async function createTrialPaymentRequest(userId) {
   }
 
   return {
-    redirectUrl: redirect,
+    redirectUrl: preserveCheckoutTokenQuery(redirect),
     merchantTransactionId,
     merchantSubscriptionId,
     raw: body,
@@ -162,7 +174,6 @@ async function verifySubscriptionOrderStatus(merchantTransactionId) {
     headers: {
       'Content-Type': 'application/json',
       Authorization: `O-Bearer ${accessToken}`,
-      'X-MERCHANT-ID': merchantId,
     },
   });
   const body = await readJson(response);
@@ -217,7 +228,6 @@ async function createMonthlyPaymentRequest(userId) {
     headers: {
       'Content-Type': 'application/json',
       Authorization: `O-Bearer ${accessToken}`,
-      'X-MERCHANT-ID': merchantId,
     },
     body: JSON.stringify(payload),
   });
@@ -229,10 +239,47 @@ async function createMonthlyPaymentRequest(userId) {
   }
 
   return {
-    redirectUrl: redirect,
+    redirectUrl: preserveCheckoutTokenQuery(redirect),
     merchantTransactionId,
     raw: body,
   };
+}
+
+async function createOneTimePaymentRequest(userId) {
+  const merchantTransactionId = generateMerchantTransactionId(userId);
+  const accessToken = await getAccessToken();
+  const payload = {
+    merchantOrderId: merchantTransactionId,
+    amount: oneTimeChargeAmountPaise,
+    expireAfter: 1200,
+    metaInfo: {
+      udf1: String(userId),
+      udf2: 'one_time_access',
+      udf3: '30_days',
+      udf4: 'edunex',
+    },
+    paymentFlow: {
+      type: 'PG_CHECKOUT',
+      message: 'Skillomate 30-day access',
+      merchantUrls: {
+        redirectUrl: `${redirectUrl}?merchantTransactionId=${encodeURIComponent(merchantTransactionId)}`,
+      },
+    },
+  };
+  const response = await fetch(`${baseUrl}/checkout/v2/pay`, {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      Authorization: `O-Bearer ${accessToken}`,
+    },
+    body: JSON.stringify(payload),
+  });
+  const body = await readJson(response);
+  const redirect = body.redirectUrl || body.data?.redirectUrl;
+  if (!response.ok || !redirect) {
+    throw new Error(body.message || body.error || 'PhonePe payment URL request failed');
+  }
+  return { redirectUrl: preserveCheckoutTokenQuery(redirect), merchantTransactionId };
 }
 
 async function verifyPaymentStatus(merchantTransactionId) {
@@ -242,7 +289,6 @@ async function verifyPaymentStatus(merchantTransactionId) {
     headers: {
       'Content-Type': 'application/json',
       Authorization: `O-Bearer ${accessToken}`,
-      'X-MERCHANT-ID': merchantId,
     },
   });
   const body = await readJson(response);
@@ -253,7 +299,9 @@ async function verifyPaymentStatus(merchantTransactionId) {
   return {
     success,
     state: String(state || '').toUpperCase(),
-    transactionId: data.transactionId || data.orderId || data.merchantOrderId || merchantTransactionId,
+    amount: Number(data.amount),
+    transactionId: data.paymentDetails?.find((detail) => detail.state === 'COMPLETED')?.transactionId
+      || data.transactionId || data.orderId || data.merchantOrderId || merchantTransactionId,
     paymentInstrument: getPaymentInstrumentFromStatus(data),
     mandateId: data.mandateId || data.subscriptionId || null,
     raw: body,
@@ -345,6 +393,7 @@ module.exports = {
   generateMerchantSubscriptionId,
   createTrialPaymentRequest,
   createMonthlyPaymentRequest,
+  createOneTimePaymentRequest,
   verifyPaymentStatus,
   verifySubscriptionOrderStatus,
   verifyWebhookSignature,
@@ -352,4 +401,8 @@ module.exports = {
   config,
   readiness,
   merchantId,
+  oneTimeAmountPaise,
+  oneTimeChargeAmountPaise,
+  oneTimeAccessDays,
+  preserveCheckoutTokenQuery,
 };

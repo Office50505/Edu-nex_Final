@@ -5,6 +5,8 @@ import { runLegacyPage } from "../legacyRuntime.js";
 import { usePageStyle } from "../hooks/usePageStyle.js";
 import { useEduNexRuntimeReady } from "../hooks/useEduNexRuntimeReady.js";
 import { courseEntryHref } from "../lib/courseNavigation.js";
+import { canOpenCourseForAccess, courseId, isPrimaryTrialCourse, normalizeAccessPhase, primaryTrialCourseId } from "../lib/courseAccess.js";
+import { route } from "../lib/routes.js";
 
 function coursesArray(response) {
   if (Array.isArray(response)) return response;
@@ -22,10 +24,6 @@ function localWishlist() {
 
 function saveLocalWishlist(ids) {
   localStorage.setItem("edunexWishlistLocal", JSON.stringify(Array.from(ids)));
-}
-
-function courseId(course) {
-  return String(course?._id || course?.id || window.EduNex?.courseId?.(course) || "");
 }
 
 function WishlistHeartIcon({ filled }) {
@@ -57,6 +55,7 @@ function normalizeCourse(course) {
   return {
     ...course,
     id,
+    slug: course.slug || "",
     title: course.title || "Untitled course",
     description: plainCourseDescription(course.description) || "Build practical AI skills with guided lessons and projects.",
     categoryName: window.EduNex?.courseCategory?.(course) || (typeof course.category === "string" ? course.category : course.category?.name) || "Course",
@@ -64,6 +63,21 @@ function normalizeCourse(course) {
     lessonCount: Array.isArray(course.videos) ? course.videos.length : 0,
     rating: course.rating || course.averageRating || "4.8",
   };
+}
+
+function courseTime(course) {
+  const value = new Date(course?.publishedAt || course?.createdAt || 0).getTime();
+  return Number.isFinite(value) ? value : 0;
+}
+
+function orderCoursesForAccess(courses) {
+  return [...courses].sort((left, right) => {
+    const leftPrimary = isPrimaryTrialCourse(left);
+    const rightPrimary = isPrimaryTrialCourse(right);
+    if (leftPrimary !== rightPrimary) return leftPrimary ? -1 : 1;
+    if (leftPrimary && rightPrimary) return courseTime(left) - courseTime(right);
+    return courseTime(right) - courseTime(left);
+  });
 }
 
 function driveThumbnailFallback(course) {
@@ -105,6 +119,50 @@ function groupCourses(courses) {
   return Array.from(groups.entries());
 }
 
+const PLANNED_COURSES = [
+  "AI Video Ads for Business",
+  "AI Photography & Product Shoots",
+  "AI Music & Songs",
+  "AI Cartoon & Animation",
+  "Create Your Own AI Bot",
+  "Build Websites & Apps with AI",
+  "AI Automation",
+  "How to Earn Money with AI",
+  "Faceless YouTube Channel with AI",
+  "AI for Your Business",
+  "ChatGPT Masterclass",
+  "AI Voice & Dubbing",
+  "Top AI Tools Every Month",
+];
+
+function PreviewCourseCard({ title, subtitle, badge, image, variant, onOpen }) {
+  return (
+    <button
+      className={`course-card course-preview-card course-preview-card--${variant}`}
+      type="button"
+      onClick={onOpen}
+      aria-label={title}
+    >
+      <div className="course-thumb-wrap">
+        {image ? <img className="course-thumb" src={image} alt="" aria-hidden="true" /> : <div className="course-preview-fallback" aria-hidden="true" />}
+        <span className="course-cat-badge badge-agency">{badge}</span>
+        <span className="course-preview-lock">Unlocks after completing previous course</span>
+      </div>
+      <div className="course-body">
+        <h3 className="course-title-main">{title}</h3>
+        <div className="course-author-line">{subtitle}</div>
+        <div className="course-stats">
+          <div className="stat-item"><i className="fas fa-clock" aria-hidden="true"></i> Self paced</div>
+          <div className="stat-item"><i className="fas fa-star star-icon" aria-hidden="true"></i> Skillomate</div>
+        </div>
+        <div className="course-card-actions">
+          <span className="btn-trial course-preview-cta">Complete current course</span>
+        </div>
+      </div>
+    </button>
+  );
+}
+
 function initialCourseFilters() {
   const params = new URLSearchParams(window.location.search);
   const search = params.get("search") || params.get("q") || "";
@@ -117,8 +175,12 @@ export function CoursesPage() {
   const [search, setSearch] = useState(initialFilters.search);
   const [suggestionsOpen, setSuggestionsOpen] = useState(false);
   const [hasAccess, setHasAccess] = useState(false);
+  const [accessPhase, setAccessPhase] = useState("none");
+  const [trialEligible, setTrialEligible] = useState(null);
+  const [courseAccessIds, setCourseAccessIds] = useState(() => new Set());
   const [wishlist, setWishlist] = useState(() => localWishlist());
   const [state, setState] = useState("loading");
+  const [previewModal, setPreviewModal] = useState(null);
   const runtimeReady = useEduNexRuntimeReady();
 
   usePageStyle("react-page-style-courses", coursesPage.styles);
@@ -139,16 +201,27 @@ export function CoursesPage() {
     const localAccess = hasLocalCourseAccess();
     if (!window.EduNex?.getAccessToken?.()) {
       setHasAccess(localAccess);
+      setAccessPhase(localAccess ? "full" : "none");
+      setTrialEligible(localAccess ? false : null);
+      setCourseAccessIds(new Set());
       return localAccess;
     }
     setHasAccess(localAccess);
     try {
       const data = await window.EduNex.authRequest("/api/payment/subscription-status");
-      const active = window.EduNex?.hasCourseAccess?.(data) || localAccess;
+      const purchasedIds = new Set((data?.courseIds || data?.courseEntitlements?.map((item) => item.courseId) || []).map(String));
+      const phase = normalizeAccessPhase(data, localAccess);
+      const active = phase === "full" || localAccess;
       setHasAccess(active);
+      setAccessPhase(phase);
+      setTrialEligible(data?.trialEligible !== false);
+      setCourseAccessIds(purchasedIds);
       return active;
     } catch (_) {
       setHasAccess(localAccess);
+      setAccessPhase(localAccess ? "full" : "none");
+      setTrialEligible(localAccess ? false : null);
+      setCourseAccessIds(new Set());
       return localAccess;
     }
   };
@@ -172,7 +245,7 @@ export function CoursesPage() {
       const catalogueRequest = window.EduNex.request("/api/courses");
       const supportingRequests = Promise.allSettled([hydrateCourseAccess(), hydrateWishlist()]);
       const data = await catalogueRequest;
-      setCourses(coursesArray(data).map(normalizeCourse));
+      setCourses(orderCoursesForAccess(coursesArray(data).map(normalizeCourse)));
       setState("ready");
       void supportingRequests;
     } catch (error) {
@@ -211,9 +284,15 @@ export function CoursesPage() {
   const showSearchSuggestions = suggestionsOpen && searchSuggestions.length > 0;
   const filteredCourses = useMemo(() => {
     const query = search.trim().toLowerCase();
-    return courses.filter((course) => !query || `${course.title} ${course.description} ${course.categoryName}`.toLowerCase().includes(query));
+    return orderCoursesForAccess(courses.filter((course) => !query || `${course.title} ${course.description} ${course.categoryName}`.toLowerCase().includes(query)));
   }, [courses, search]);
+  const filteredPlannedCourses = useMemo(() => {
+    const query = search.trim().toLowerCase();
+    return PLANNED_COURSES.filter((title) => !query || title.toLowerCase().includes(query));
+  }, [search]);
   const priorityCourseId = filteredCourses[0]?.id;
+  const trialCourseId = primaryTrialCourseId(courses);
+  const trialCourse = courses.find((course) => course.id === trialCourseId);
 
   const toggleWishlist = async (courseId) => {
     if (!courseId) return;
@@ -238,9 +317,30 @@ export function CoursesPage() {
     } catch (_) {}
   };
 
+  const canOpenCourse = (course) => canOpenCourseForAccess(course, { accessPhase, courseAccessIds, trialCourseId });
+
+  const isPrimaryCheckoutCourse = (course) => accessPhase === "none" && course.id === trialCourseId;
+
+  const isCourseLocked = (course) => accessPhase !== "full" && !canOpenCourse(course) && !isPrimaryCheckoutCourse(course);
+
   const openCourse = (course) => {
-    window.location.href = courseEntryHref(course, { hasAccess });
+    window.location.href = courseEntryHref(course, { hasAccess: canOpenCourse(course) });
   };
+
+  const openUnlockPayment = () => {
+    window.location.href = route("payment.html?plan=monthly");
+  };
+
+  const openPrimaryCheckout = (course) => {
+    if (trialEligible === false) {
+      openUnlockPayment();
+      return;
+    }
+    openCourse(course);
+  };
+
+  const groupedCourseRows = useMemo(() => groupCourses(filteredCourses), [filteredCourses]);
+  const previewImage = filteredCourses[0]?.image || courses[0]?.image || "";
 
   const updateSearch = (value) => {
     setSearch(value);
@@ -253,6 +353,140 @@ export function CoursesPage() {
 
   return (
     <div className="react-page-root" data-page="courses.html">
+      <style>{`
+        @media (min-width: 901px) {
+          .react-page-root[data-page="courses.html"] .search-section .container,
+          .react-page-root[data-page="courses.html"] .curriculum-section .container,
+          .react-page-root[data-page="courses.html"] .path-section .container {
+            max-width: 1120px !important;
+            margin-inline: auto !important;
+          }
+          .react-page-root[data-page="courses.html"] .courses-grid {
+            display: grid !important;
+            grid-template-columns: repeat(3, 368px) !important;
+            justify-content: start !important;
+            align-items: stretch !important;
+            gap: 24px !important;
+          }
+          .react-page-root[data-page="courses.html"] .course-card {
+            width: 368px !important;
+            max-width: 368px !important;
+            min-height: 430px !important;
+          }
+          .react-page-root[data-page="courses.html"] .course-thumb-wrap {
+            aspect-ratio: 16 / 9 !important;
+          }
+        }
+        @media (min-width: 901px) and (max-width: 1280px) {
+          .react-page-root[data-page="courses.html"] .courses-grid {
+            grid-template-columns: repeat(2, minmax(320px, 368px)) !important;
+          }
+          .react-page-root[data-page="courses.html"] .course-card {
+            width: 100% !important;
+            max-width: 368px !important;
+          }
+        }
+        .react-page-root[data-page="courses.html"] .course-preview-card {
+          appearance: none;
+          border: 1px solid rgba(255, 182, 38, 0.22);
+          color: inherit;
+          text-align: left;
+          cursor: pointer;
+          position: relative;
+          overflow: hidden;
+        }
+        .react-page-root[data-page="courses.html"] .course-preview-card .course-thumb,
+        .react-page-root[data-page="courses.html"] .course-preview-fallback {
+          filter: blur(7px) saturate(0.72) brightness(0.68);
+          transform: scale(1.04);
+        }
+        .react-page-root[data-page="courses.html"] .course-preview-fallback {
+          width: 100%;
+          height: 100%;
+          background: radial-gradient(circle at 30% 30%, rgba(218, 155, 39, 0.52), transparent 34%), linear-gradient(135deg, #1a1610, #050505);
+        }
+        .react-page-root[data-page="courses.html"] .course-preview-lock {
+          position: absolute;
+          left: 18px;
+          right: 18px;
+          bottom: 18px;
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          min-height: 42px;
+          padding: 8px 14px;
+          border-radius: 16px;
+          background: rgba(0, 0, 0, 0.72);
+          border: 1px solid rgba(255, 182, 38, 0.58);
+          color: #fff;
+          font-weight: 900;
+          line-height: 1.25;
+          text-align: center;
+          letter-spacing: 0;
+          backdrop-filter: blur(10px);
+          box-shadow: 0 12px 28px rgba(0, 0, 0, .28);
+        }
+        .react-page-root[data-page="courses.html"] .course-preview-cta {
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          width: 100%;
+          pointer-events: none;
+        }
+        .react-page-root[data-page="courses.html"] .course-preview-modal-backdrop {
+          position: fixed;
+          inset: 0;
+          z-index: 80;
+          display: grid;
+          place-items: center;
+          padding: 20px;
+          background: rgba(0, 0, 0, 0.72);
+          backdrop-filter: blur(8px);
+        }
+        .react-page-root[data-page="courses.html"] .course-preview-modal {
+          width: min(420px, 100%);
+          border-radius: 22px;
+          border: 1px solid rgba(255, 182, 38, 0.24);
+          background: #111;
+          padding: 24px;
+          box-shadow: 0 30px 90px rgba(0, 0, 0, 0.5);
+        }
+        .react-page-root[data-page="courses.html"] .course-preview-modal h3 {
+          margin: 0;
+          color: #fff;
+          font-size: 24px;
+          line-height: 1.1;
+        }
+        .react-page-root[data-page="courses.html"] .course-preview-modal p {
+          margin: 12px 0 20px;
+          color: rgba(255, 255, 255, 0.72);
+          line-height: 1.55;
+        }
+        .react-page-root[data-page="courses.html"] .course-preview-modal-actions {
+          display: grid;
+          grid-template-columns: 1fr 1fr;
+          gap: 10px;
+        }
+        .react-page-root[data-page="courses.html"] .course-preview-modal-actions button,
+        .react-page-root[data-page="courses.html"] .course-preview-modal-actions a {
+          min-height: 46px;
+          border-radius: 14px;
+          border: 1px solid rgba(255, 255, 255, 0.12);
+          display: inline-flex;
+          align-items: center;
+          justify-content: center;
+          font-weight: 900;
+          text-decoration: none;
+        }
+        .react-page-root[data-page="courses.html"] .course-preview-modal-actions button {
+          background: rgba(255, 255, 255, 0.08);
+          color: #fff;
+        }
+        .react-page-root[data-page="courses.html"] .course-preview-modal-actions a {
+          background: #d59623;
+          color: #050505;
+        }
+      `}</style>
       <section className="search-section">
         <div className="container">
           <h1 className="sr-only">Explore Courses</h1>
@@ -315,7 +549,7 @@ export function CoursesPage() {
               </div>
             </div>
           ) : null}
-          {state === "ready" && !filteredCourses.length ? (
+          {state === "ready" && !filteredCourses.length && !filteredPlannedCourses.length ? (
             <div className="category-block">
               <div className="section-header">
                 <div className="section-header-left">
@@ -325,7 +559,7 @@ export function CoursesPage() {
               </div>
             </div>
           ) : null}
-          {state === "ready" ? groupCourses(filteredCourses).map(([group, rows]) => (
+          {state === "ready" ? groupedCourseRows.map(([group, rows]) => (
             <div className="category-block" key={group}>
               <div className="section-header">
                 <div className="section-header-left">
@@ -337,20 +571,45 @@ export function CoursesPage() {
                 {rows.map((course) => {
                   const duration = course.duration || (course.lessonCount ? `${course.lessonCount} Lessons` : "Self paced");
                   const saved = wishlist.has(course.id);
+                  const canOpen = canOpenCourse(course);
+                  const primaryCheckout = isPrimaryCheckoutCourse(course);
+                  const lockedByAccess = isCourseLocked(course);
+                  const buttonLabel = lockedByAccess
+                    ? accessPhase === "trial"
+                      ? "Unlock now"
+                      : trialEligible === false
+                        ? "Subscribe to unlock"
+                        : "Start trial first"
+                    : canOpen
+                      ? "View Course"
+                      : trialEligible === false
+                        ? "Start ₹499"
+                        : "Start ₹1 trial";
+                  const lockLabel = accessPhase === "trial"
+                    ? "Unlocks after 24 hours"
+                    : trialEligible === false
+                      ? "Subscribe to unlock"
+                      : "Start the ₹1 trial first";
+                  const handleCourseOpen = () => {
+                    if (lockedByAccess) setPreviewModal("locked");
+                    else if (primaryCheckout) openPrimaryCheckout(course);
+                    else openCourse(course);
+                  };
                   return (
                     <div
-                      className={`course-card${hasAccess ? " has-access" : ""}`}
+                      className={`course-card${hasAccess ? " has-access" : ""}${lockedByAccess ? " is-trial-locked" : ""}`}
                       data-course-card-id={course.id}
                       data-title={course.title.toLowerCase()}
                       data-category={course.categoryName.toLowerCase()}
                       role="link"
                       tabIndex={0}
                       key={course.id}
-                      onClick={() => openCourse(course)}
+                      aria-disabled={lockedByAccess}
+                      onClick={handleCourseOpen}
                       onKeyDown={(event) => {
                         if (event.key !== "Enter" && event.key !== " ") return;
                         event.preventDefault();
-                        openCourse(course);
+                        handleCourseOpen();
                       }}
                     >
                       <div className="course-thumb-wrap">
@@ -366,6 +625,7 @@ export function CoursesPage() {
                           onError={(event) => handleCourseImageError(event, course)}
                         />
                         <span className="course-cat-badge badge-agency">{course.categoryName}</span>
+                        {lockedByAccess ? <span className="course-lock-badge">{lockLabel}</span> : null}
                       </div>
                       <div className="course-body">
                         <h3 className="course-title-main">{course.title}</h3>
@@ -376,12 +636,18 @@ export function CoursesPage() {
                         </div>
                         <div className="course-price-row">
                           <div className="price-left">
-                            <span className="price-trial">₹499</span>
+                            <span className="price-trial">{primaryCheckout && trialEligible !== false ? "₹1 trial" : "₹499"}</span>
                           </div>
                         </div>
                         <div className="course-card-actions">
-                          <button className="btn-trial" type="button" data-course-id={course.id} onClick={(event) => { event.stopPropagation(); openCourse(course); }}>
-                            {hasAccess ? "View Course" : "Start ₹499"}
+                          <button className="btn-trial" type="button" data-course-id={course.id} onClick={(event) => {
+                            event.stopPropagation();
+                            if (lockedByAccess && accessPhase === "none") openPrimaryCheckout(trialCourse || course);
+                            else if (lockedByAccess) openUnlockPayment();
+                            else if (primaryCheckout) openPrimaryCheckout(course);
+                            else openCourse(course);
+                          }}>
+                            {buttonLabel}
                           </button>
                           <button
                             className={`wishlist-btn${saved ? " is-saved" : ""}`}
@@ -407,6 +673,32 @@ export function CoursesPage() {
               </div>
             </div>
           )) : null}
+          {state === "ready" && filteredPlannedCourses.length ? (
+            <div className="category-block">
+              <div className="section-header">
+                <div className="section-header-left">
+                  <h2>Coming Soon</h2>
+                  <p>New Skillomate courses currently in preparation</p>
+                </div>
+              </div>
+              <div className="courses-grid">
+                {filteredPlannedCourses.map((title) => {
+                  const index = PLANNED_COURSES.indexOf(title);
+                  return (
+                    <PreviewCourseCard
+                      title={title}
+                      subtitle="New lessons are being prepared."
+                      badge={index < 5 ? "CREATIVE AI" : index < 8 ? "BUILD WITH AI" : index < 12 ? "AI CAREER" : "DAILY AI"}
+                      image={previewImage}
+                      variant="soon"
+                      onOpen={() => setPreviewModal("soon")}
+                      key={title}
+                    />
+                  );
+                })}
+              </div>
+            </div>
+          ) : null}
         </div>
       </section>
 
@@ -432,6 +724,22 @@ export function CoursesPage() {
           </div>
         </div>
       </section> : null}
+      {previewModal ? (
+        <div className="course-preview-modal-backdrop" role="presentation" onMouseDown={() => setPreviewModal(null)}>
+          <div className="course-preview-modal" role="dialog" aria-modal="true" aria-labelledby="coursePreviewTitle" onMouseDown={(event) => event.stopPropagation()}>
+            <h3 id="coursePreviewTitle">{previewModal === "locked" ? "Unlock this course now" : "Unlocks after completing previous course"}</h3>
+            <p>
+              {previewModal === "locked"
+                ? "This course unlocks automatically after 24 hours, or you can unlock it right now with full access."
+                : "Finish the previous course to unlock this next Skillomate course."}
+            </p>
+            <div className="course-preview-modal-actions">
+              <button type="button" onClick={() => setPreviewModal(null)}>Close</button>
+              {previewModal === "locked" ? <a href={route("payment.html?plan=monthly")}>Unlock now</a> : <button type="button" onClick={() => setPreviewModal(null)}>Okay</button>}
+            </div>
+          </div>
+        </div>
+      ) : null}
     </div>
   );
 }

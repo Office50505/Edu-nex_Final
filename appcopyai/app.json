@@ -13,7 +13,7 @@
     ],
     "android": {
       "package": "com.skillomate.app",
-      "versionCode": 15,
+      "versionCode": 25,
       "permissions": [
         "android.permission.POST_NOTIFICATIONS"
       ],
@@ -28,24 +28,50 @@
       "icon": "./assets/icon.png",
       "adaptiveIcon": {
         "foregroundImage": "./assets/adaptive-icon.png",
-        "backgroundColor": "#FAF7F1"
+        "backgroundColor": "#000000"
       },
-      "softwareKeyboardLayoutMode": "pan",
-      "userInterfaceStyle": "automatic"
+      "intentFilters": [
+        {
+          "action": "VIEW",
+          "autoVerify": true,
+          "category": [
+            "BROWSABLE",
+            "DEFAULT"
+          ],
+          "data": [
+            {
+              "scheme": "https",
+              "host": "skillomate.in",
+              "pathPrefix": "/videos"
+            }
+          ]
+        }
+      ],
+      "softwareKeyboardLayoutMode": "resize",
+      "userInterfaceStyle": "dark"
     },
     "ios": {
       "bundleIdentifier": "com.alihussainkhan.edunexfinal",
-      "buildNumber": "19",
+      "buildNumber": "35",
       "icon": "./assets/icon.png",
-      "supportsTablet": false,
+      "userInterfaceStyle": "dark",
+      "supportsTablet": true,
       "config": {
         "usesNonExemptEncryption": false
       },
       "infoPlist": {
         "CFBundleDisplayName": "Skillomate",
-        "CADisableMinimumFrameDurationOnPhone": true,
         "ITSAppUsesNonExemptEncryption": false,
         "NSPhotoLibraryUsageDescription": "Allow Skillomate to choose a profile photo from your photo library.",
+        "UISupportedInterfaceOrientations": [
+          "UIInterfaceOrientationPortrait"
+        ],
+        "UISupportedInterfaceOrientations~ipad": [
+          "UIInterfaceOrientationPortrait",
+          "UIInterfaceOrientationPortraitUpsideDown",
+          "UIInterfaceOrientationLandscapeLeft",
+          "UIInterfaceOrientationLandscapeRight"
+        ],
         "NSAppTransportSecurity": {
           "NSAllowsArbitraryLoads": false
         }
@@ -55,7 +81,12 @@
     "plugins": [
       "expo-sharing",
       "expo-font",
-      "expo-video",
+      [
+        "expo-video",
+        {
+          "supportsPictureInPicture": true
+        }
+      ],
       "expo-secure-store",
       "react-native-iap",
       "expo-asset"

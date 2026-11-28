@@ -186,8 +186,28 @@ function lessonEditKey(video, index) {
   return String(video?._id || video?.key || `lesson-${index}`);
 }
 
+function applyMetadataResults(videos, results) {
+  return videos.map((video) => {
+    const checked = results.find(({ lesson }) => (
+      video.key === lesson.key
+      && video.videoUrl === lesson.videoUrl
+      && video.provider === lesson.provider
+    ));
+    if (!checked) return video;
+
+    const canReplaceDuration = !checked.error
+      && String(video.duration) === String(checked.lesson.duration);
+    return {
+      ...video,
+      duration: canReplaceDuration ? String(checked.duration) : video.duration,
+      metadataMessage: checked.message,
+      metadataError: checked.error,
+    };
+  });
+}
+
 export function AdminUploadPage() {
-  const [bulk, setBulk] = useState('');
+  const [bulk, setBulk] = useState("");
   const [preview, setPreview] = useState(null);
   const [cloudHost, setCloudHost] = useState(CLOUDFRONT_HOST);
   useEffect(() => { adminJson('/api/admin/video-providers').then(data => setCloudHost(data.cloudFrontHost)).catch(() => {}); }, []);
@@ -199,45 +219,87 @@ export function AdminUploadPage() {
   const checkingRef = useRef(false);
   const mountedRef = useRef(true);
   const [checking, setChecking] = useState(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+
+  async function inspectLessons(lessons) {
+    let cursor = 0;
+    const results = [];
+    async function worker() {
+      while (cursor < lessons.length && mountedRef.current) {
+        const lesson = lessons[cursor++];
+        try {
+          const error = videoError(lesson, cloudHost);
+          if (error) throw new Error(error);
+          const metadata = await adminJson('/api/admin/video-metadata', {
+            method: 'POST',
+            body: JSON.stringify(lesson),
+          }, `Could not detect the duration for ${lesson.title || 'this lesson'}.`);
+          const duration = Number(metadata.duration);
+          if (!Number.isFinite(duration) || duration <= 0) throw new Error('The video provider did not return a valid duration.');
+          results.push({ lesson, duration, message: metadata.message || `Duration detected: ${duration} seconds.`, error: false });
+        } catch (error) {
+          results.push({ lesson, message: error.message || 'Duration could not be detected.', error: true });
+        }
+      }
+    }
+    await Promise.all(Array.from({ length: Math.min(3, lessons.length) }, worker));
+    return results;
+  }
+
+  async function checkLessons(lessons, { announce = true } = {}) {
+    if (checkingRef.current || !lessons.length) return null;
+    checkingRef.current = true;
+    setChecking(true);
+    try {
+      const results = await inspectLessons(lessons);
+      if (!mountedRef.current) return null;
+      const succeeded = results.filter((result) => !result.error).length;
+      const failed = results.length - succeeded;
+      setForm((current) => ({ ...current, videos: applyMetadataResults(current.videos, results) }));
+      if (succeeded) setHasUnsavedChanges(true);
+      if (announce) {
+        setMessageType(failed ? 'error' : 'success');
+        setMessage(failed
+          ? `${succeeded} duration${succeeded === 1 ? '' : 's'} detected; ${failed} lesson${failed === 1 ? '' : 's'} need attention.`
+          : `${succeeded} lesson duration${succeeded === 1 ? '' : 's'} detected.`);
+      }
+      return results;
+    } finally {
+      checkingRef.current = false;
+      if (mountedRef.current) setChecking(false);
+    }
+  }
+
+  function importBulk() {
+    try {
+      const imported = importLessons(bulk);
+      for (const lesson of imported) {
+        const error = videoError(lesson, cloudHost);
+        if (error) throw new Error(`${lesson.title}: ${error}`);
+      }
+      const existing = form.videos.filter((video) => video.title || video.videoUrl);
+      if (existing.length + imported.length > 500) throw new Error('A course can contain at most 500 lessons.');
+      if (imported.some((lesson) => existing.some((video) => video.videoUrl === lesson.videoUrl))) {
+        throw new Error('One of these URLs is already in the course. Remove it from the import first.');
+      }
+      const lessons = imported.map((video, index) => ({ ...makeVideo(index), ...video }));
+      setForm((current) => ({ ...current, videos: [...current.videos.filter((video) => video.title || video.videoUrl), ...lessons] }));
+      setHasUnsavedChanges(true);
+      setBulk('');
+      setMessage('Lessons imported. Checking durations; review the generated titles and preview playback.');
+      setMessageType('success');
+      void checkLessons(lessons);
+    } catch (error) {
+      setMessage(error.message || 'Lessons could not be imported.');
+      setMessageType('error');
+    }
+  }
   const [extractingNotesIndex, setExtractingNotesIndex] = useState(null);
   const [notesExtraction, setNotesExtraction] = useState(null);
   const [draggingNotesIndex, setDraggingNotesIndex] = useState(null);
-  useEffect(() => { mountedRef.current=true; return () => { mountedRef.current=false; }; }, []);
-  async function checkLessons(lessons) {
-    if (checkingRef.current) return;
-    checkingRef.current=true;setChecking(true);
-    let cursor=0;
-    async function worker() {
-      while (cursor < lessons.length && mountedRef.current) {
-        const lesson=lessons[cursor++];
-        let result;
-        try {
-          const error=videoError(lesson,cloudHost);if(error)throw new Error(error);
-          result=await adminJson('/api/admin/video-metadata',{method:'POST',body:JSON.stringify(lesson)});
-        } catch(error) { result={message:error.message,error:true}; }
-        if(!mountedRef.current)return;
-        setForm(current=>({...current,videos:current.videos.map(v=>v.key===lesson.key && v.videoUrl===lesson.videoUrl && v.provider===lesson.provider ? {...v,
-          duration: !result.error && String(v.duration)===String(lesson.duration) ? String(result.duration) : v.duration,
-          metadataMessage:result.message,metadataError:!!result.error} : v)}));
-      }
-    }
-    try { await Promise.all(Array.from({length:Math.min(3,lessons.length)},worker)); }
-    finally { checkingRef.current=false;if(mountedRef.current)setChecking(false); }
-  }
-  function importBulk() {
-    try {
-      const imported=importLessons(bulk);
-      for(const lesson of imported){const error=videoError(lesson,cloudHost);if(error)throw new Error(`${lesson.title}: ${error}`);}
-      const existing=form.videos.filter(v=>v.title||v.videoUrl);
-      if(existing.length+imported.length>500)throw new Error('A course can contain at most 500 lessons.');
-      if(imported.some(v=>existing.some(old=>old.videoUrl===v.videoUrl)))throw new Error('One of these URLs is already in the course. Remove it from the import first.');
-      const lessons=imported.map((v,i)=>({...makeVideo(i),...v}));
-      setForm(current=>({...current,videos:[...current.videos.filter(v=>v.title||v.videoUrl),...lessons]}));
-      setHasUnsavedChanges(true);
-      setBulk('');setMessage('Lessons imported. Checking durations; review the generated titles and preview playback.');setMessageType('success');
-      void checkLessons(lessons);
-    } catch(error){setMessage(error.message);setMessageType('error');}
-  }
 
   async function extractLessonNotes(index, file) {
     if (!file) return;
@@ -309,6 +371,7 @@ export function AdminUploadPage() {
   const [hasUnsavedChanges, setHasUnsavedChanges] = useState(false);
   const [dirtyLessonNotes, setDirtyLessonNotes] = useState(() => new Set());
   const [savingLessonNotes, setSavingLessonNotes] = useState("");
+  const [lessonAiState, setLessonAiState] = useState({});
   const [lessonNotesStatus, setLessonNotesStatus] = useState({});
   const [message, setMessage] = useState("");
   const [messageType, setMessageType] = useState("success");
@@ -418,8 +481,112 @@ export function AdminUploadPage() {
     }
     setForm((current) => ({
       ...current,
-      videos: current.videos.map((video, videoIndex) => videoIndex === index ? { ...video, [field]: value, ...(['videoUrl','provider'].includes(field) ? {duration:'',metadataMessage:'',metadataError:false} : {}) } : video),
+      videos: current.videos.map((video, videoIndex) => videoIndex === index ? {
+        ...video,
+        [field]: value,
+        ...(['videoUrl','provider'].includes(field) ? {duration:'',metadataMessage:'',metadataError:false} : {}),
+        ...(field === 'duration' ? { metadataMessage: value ? 'Duration entered manually.' : '', metadataError: false } : {}),
+      } : video),
     }));
+  }
+
+  function lessonAiKey(video, index) {
+    return lessonEditKey(video, index);
+  }
+
+  function updateLessonAiPrompt(index, value) {
+    const key = lessonAiKey(form.videos[index], index);
+    setLessonAiState((current) => ({
+      ...current,
+      [key]: { ...(current[key] || {}), prompt: value, error: "", message: "" },
+    }));
+  }
+
+  async function generateLessonWithAi(index) {
+    const video = form.videos[index];
+    const key = lessonAiKey(video, index);
+    const prompt = String(lessonAiState[key]?.prompt || "").trim();
+    if (prompt.length < 10) {
+      setLessonAiState((current) => ({
+        ...current,
+        [key]: { ...(current[key] || {}), error: "Enter a clearer lesson prompt first.", loading: false },
+      }));
+      return;
+    }
+
+    setLessonAiState((current) => ({
+      ...current,
+      [key]: { ...(current[key] || {}), loading: true, error: "", message: "Generating lesson..." },
+    }));
+    setMessage("");
+
+    try {
+      const data = await adminJson("/api/admin/lesson-ai/generate", {
+        method: "POST",
+        body: JSON.stringify({
+          prompt,
+          courseId: editCourseId || "",
+          videoId: video?._id || "",
+          courseTitle: form.title,
+          courseDescription: form.description,
+          lessonIndex: index + 1,
+          existingLesson: {
+            title: video?.title || "",
+            topic: video?.topic || "",
+            description: video?.description || "",
+            notes: video?.notes || "",
+            examplePrompt: video?.examplePrompt || "",
+          },
+        }),
+      }, "Lesson AI could not generate this lesson.");
+
+      const lesson = data.lesson || {};
+      setForm((current) => ({
+        ...current,
+        videos: current.videos.map((item, videoIndex) => videoIndex === index ? {
+          ...item,
+          title: lesson.title || item.title,
+          topic: lesson.topic || item.topic,
+          description: lesson.description || item.description,
+          notes: lesson.notes || item.notes,
+          examplePrompt: lesson.examplePrompt || item.examplePrompt,
+        } : item),
+      }));
+
+      if (data.saved) {
+        setDirtyLessonNotes((current) => {
+          const next = new Set(current);
+          next.delete(key);
+          return next;
+        });
+        setLessonNotesStatus((current) => ({
+          ...current,
+          [key]: { type: "success", message: "Lesson AI generated and saved." },
+        }));
+      } else {
+        setHasUnsavedChanges(true);
+      }
+
+      setLessonAiState((current) => ({
+        ...current,
+        [key]: {
+          ...(current[key] || {}),
+          loading: false,
+          error: "",
+          message: data.saved ? "Lesson generated and saved." : "Lesson generated. Save the course to publish it.",
+        },
+      }));
+      setMessageType("success");
+      setMessage(data.saved ? `Lesson ${index + 1} generated and saved.` : `Lesson ${index + 1} generated. Save the course to keep it.`);
+    } catch (error) {
+      const detail = error.message || "Lesson AI failed. Check the prompt and try again.";
+      setLessonAiState((current) => ({
+        ...current,
+        [key]: { ...(current[key] || {}), loading: false, error: detail, message: "" },
+      }));
+      setMessageType("error");
+      setMessage(detail);
+    }
   }
 
   function addVideo() {
@@ -561,6 +728,32 @@ export function AdminUploadPage() {
     }
     const invalid = form.videos.map((video,index)=>({index,error:videoError(video,cloudHost)})).find(item=>item.error);
     if(invalid){setMessageType('error');setMessage(`Lesson ${invalid.index+1}: ${invalid.error}`);return;}
+    let videosForSubmit = form.videos;
+    const missingDurations = form.status === 'published'
+      ? videosForSubmit.filter((video) => !Number.isFinite(Number(video.duration)) || Number(video.duration) <= 0)
+      : [];
+    if (missingDurations.length) {
+      setSubmitting(true);
+      setMessageType('success');
+      setMessage(`Detecting ${missingDurations.length} missing lesson duration${missingDurations.length === 1 ? '' : 's'}…`);
+      const results = await checkLessons(missingDurations, { announce: false });
+      if (!results) {
+        setSubmitting(false);
+        setMessageType('error');
+        setMessage('Duration detection is already running. Wait for it to finish, then save again.');
+        return;
+      }
+      videosForSubmit = applyMetadataResults(form.videos, results);
+      const unresolved = videosForSubmit
+        .map((video, index) => ({ video, index }))
+        .filter(({ video }) => !Number.isFinite(Number(video.duration)) || Number(video.duration) <= 0);
+      if (unresolved.length) {
+        setSubmitting(false);
+        setMessageType('error');
+        setMessage(`Could not publish because lesson ${unresolved.map(({ index }) => index + 1).join(', ')} still ${unresolved.length === 1 ? 'has' : 'have'} no duration. Check the lesson message or enter the duration manually.`);
+        return;
+      }
+    }
     const payload = {
       title: form.title.trim(),
       slug: form.slug.trim(),
@@ -569,7 +762,7 @@ export function AdminUploadPage() {
       status: form.status,
       thumbnailUrl: normalizeThumbnailUrl(form.thumbnailUrl),
       thumbnailVerticalUrl: normalizeThumbnailUrl(form.thumbnailVerticalUrl),
-      videos: form.videos.map((video, index) => ({
+      videos: videosForSubmit.map((video, index) => ({
         _id: video._id, provider: video.provider, youtubeId: video.youtubeId, transcriptUrl: video.transcriptUrl, order: index + 1,
         title: video.title.trim() || `Video ${index + 1}`,
         topic: video.topic.trim(),
@@ -605,7 +798,13 @@ export function AdminUploadPage() {
         await savePendingLessonNotes();
       }
       setMessageType("success");
-      setMessage(isEditing ? "Course and lesson notes saved." : "Course created successfully.");
+      if (savedCourse.notificationBroadcast?.sent) {
+        setMessage(`${isEditing ? "Course and lesson notes saved" : "Course created successfully"}. ${formatNumber(savedCourse.notificationBroadcast.recipientCount)} active account${savedCourse.notificationBroadcast.recipientCount === 1 ? " was" : "s were"} notified.`);
+      } else if (payload.status === "published" && savedCourse.notificationBroadcast?.sent === false) {
+        setMessage(`${isEditing ? "Course and lesson notes saved" : "Course created successfully"}, but the automatic notification could not be sent.`);
+      } else {
+        setMessage(isEditing ? "Course and lesson notes saved." : "Course created successfully.");
+      }
       if (isEditing) {
         setForm(courseForm(savedCourse));
         setSlugTouched(true);
@@ -645,7 +844,7 @@ export function AdminUploadPage() {
         ) : <form className="course-form" onSubmit={handleSubmit}>
           <nav className="course-editor-steps" aria-label="Course editor sections">
             <div className="course-editor-step-links">
-              {["Basic details", "Pricing / access", "Course media", "Modules & lessons", "Certificate settings", "SEO metadata", "Publish settings"].map((step, index) => <a href={index < 3 ? "#title" : "#bulkLessons"} key={step}>{step}</a>)}
+              {["Basic details", "Pricing / access", "Course media", "Modules & lessons", "Certificate settings", "SEO metadata", "Publish settings"].map((step, index) => <a href={index < 3 ? "#title" : "#videos"} key={step}>{step}</a>)}
             </div>
             {isEditing ? <div className="course-editor-save">
               <span className={messageType === "error" && message ? "is-error" : hasPendingChanges ? "is-dirty" : "is-saved"} role={messageType === "error" && message ? "alert" : "status"}>
@@ -676,22 +875,6 @@ export function AdminUploadPage() {
                 <div className="field"><label htmlFor="status">Status</label><select id="status" name="status" value={form.status} onChange={(event) => updateField("status", event.target.value)}><option value="draft">Draft</option><option value="published">Published</option></select></div>
                 <div className="field"><label htmlFor="thumbnailUrl">Horizontal thumbnail URL</label><input id="thumbnailUrl" name="thumbnailUrl" type="url" placeholder="https://..." value={form.thumbnailUrl} onChange={(event) => updateField("thumbnailUrl", event.target.value)} /><small>Google Drive links are supported when the file is shared publicly.</small></div>
                 <div className="field"><label htmlFor="thumbnailVerticalUrl">Vertical thumbnail URL</label><input id="thumbnailVerticalUrl" name="thumbnailVerticalUrl" type="url" placeholder="https://..." value={form.thumbnailVerticalUrl} onChange={(event) => updateField("thumbnailVerticalUrl", event.target.value)} /><small>Use a public image URL or public Google Drive file link.</small></div>
-                <div className="field">
-                  <label htmlFor="thumbnailUpload">Upload horizontal thumbnail</label>
-                  <div className="file-upload-control">
-                    <input className="file-upload-input" id="thumbnailUpload" type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => updateThumbnailFile("thumbnailDataUrl", "thumbnailFileName", event.target.files?.[0])} />
-                    <label className="file-upload-button" htmlFor="thumbnailUpload">Choose file</label>
-                    <span className="file-upload-name">{form.thumbnailFileName || "No file chosen"}</span>
-                  </div>
-                </div>
-                <div className="field">
-                  <label htmlFor="thumbnailVerticalUpload">Upload vertical thumbnail</label>
-                  <div className="file-upload-control">
-                    <input className="file-upload-input" id="thumbnailVerticalUpload" type="file" accept="image/jpeg,image/png,image/webp" onChange={(event) => updateThumbnailFile("thumbnailVerticalDataUrl", "thumbnailVerticalFileName", event.target.files?.[0])} />
-                    <label className="file-upload-button" htmlFor="thumbnailVerticalUpload">Choose file</label>
-                    <span className="file-upload-name">{form.thumbnailVerticalFileName || "No file chosen"}</span>
-                  </div>
-                </div>
               </div>
             </div>
 
@@ -719,27 +902,49 @@ export function AdminUploadPage() {
             </aside>
           </div>
 
-          <section className="form-section admin-editor-grid" aria-label="Pricing, certificate and SEO placeholders">
-            <div><h2>Pricing / Subscription Access</h2><p>Backend API not connected for price, plan access, free/paid mode, and featured course flags.</p></div>
-            <div><h2>Certificate Settings</h2><p>Use Operations → Certification for live criteria today. Course-level certificate toggles need backend course fields.</p></div>
-            <div><h2>SEO / Metadata</h2><p>Slug, title, description, and thumbnails are saved now. Meta title and search tags need backend fields.</p></div>
-          </section>
-
-          <div className="course-publish-panel">
+          <div className="course-publish-panel" id="videos">
             <div className="publish-panel-head"><div><h2>Videos</h2><p>Add permanent video references, arrange lessons, and preview before publishing.</p></div><span>{formatNumber(form.videos.length)} {form.videos.length === 1 ? "video" : "videos"}</span></div>
-            <div className="field"><label htmlFor="bulkLessons">Paste lesson URLs</label><textarea id="bulkLessons" value={bulk} onChange={e=>setBulk(e.target.value)} placeholder={'https://d2vntxz4x493rp.cloudfront.net/Course/01_Introduction/master.m3u8\nhttps://d2vntxz4x493rp.cloudfront.net/Course/02_Next_Lesson/master.m3u8'}/><button type="button" className="secondary-button" disabled={checking} onClick={importBulk}>Import & detect durations</button></div>
+            <div className="field">
+              <label htmlFor="bulkLessons">Paste lesson URLs</label>
+              <textarea id="bulkLessons" value={bulk} onChange={(event) => setBulk(event.target.value)} placeholder={'https://d2vntxz4x493rp.cloudfront.net/Course/01_Introduction/master.m3u8\nhttps://d2vntxz4x493rp.cloudfront.net/Course/02_Next_Lesson/master.m3u8'} />
+              <button type="button" className="secondary-button" disabled={checking || !bulk.trim()} onClick={importBulk}>Import &amp; detect durations</button>
+            </div>
             <p>One URL per line. Titles and numbering come from filenames or lesson folders; numbered title + URL imports still work.</p>
-            <button type="button" className="secondary-button" disabled={checking} onClick={()=>checkLessons(form.videos)}>{checking?'Checking video details…':'Detect all durations / retry checks'}</button>
-            <p role="status">{checking?'You can keep editing while checks run.': 'Detected duration does not replace a playback preview. Retry failed checks after confirming the video URL and provider access.'}</p>
+            <button type="button" className="secondary-button" disabled={checking} onClick={() => checkLessons(form.videos)}>{checking ? 'Checking video details…' : 'Detect all durations / retry checks'}</button>
+            <p role="status">{checking ? 'You can keep editing while checks run.' : 'Publishing automatically detects missing durations. Preview lessons separately to verify picture and sound.'}</p>
             {preview ? <VideoPreview key={preview.key} video={preview} onClose={()=>setPreview(null)}/> : null}
             <div className="video-editor">
               {form.videos.map((video, index) => (
                 <article className="video-entry" key={video.key}>
                   <div className="video-entry-head"><strong className="video-entry-title">Lesson {index + 1}</strong><button type="button" className="toolbar-button" disabled={index===0} onClick={()=>moveVideo(index,-1)}>Move up</button><button type="button" className="toolbar-button" disabled={index===form.videos.length-1} onClick={()=>moveVideo(index,1)}>Move down</button><button type="button" className="toolbar-button" onClick={()=>{const error=videoError(video,cloudHost);if(error){setMessageType('error');setMessage(error);}else setPreview({...video,key:Date.now()});}}>Preview</button><button className="action-button danger" type="button" onClick={() => removeVideo(index)}>Remove</button></div>
+                  <div className="lesson-ai-panel">
+                    <label htmlFor={`lessonAiPrompt${index}`}>New Lesson AI prompt</label>
+                    <textarea
+                      id={`lessonAiPrompt${index}`}
+                      rows="3"
+                      maxLength={3000}
+                      placeholder="Describe the lesson outcome, audience, language, and key points. Example: Generate a beginner lesson on writing a cinematic Google Flow prompt."
+                      value={lessonAiState[lessonAiKey(video, index)]?.prompt || ""}
+                      onChange={(event) => updateLessonAiPrompt(index, event.target.value)}
+                    />
+                    <div className="lesson-ai-actions">
+                      <button
+                        className="secondary-button compact-button"
+                        type="button"
+                        disabled={Boolean(lessonAiState[lessonAiKey(video, index)]?.loading) || submitting || savingLessonNotes === "all"}
+                        onClick={() => generateLessonWithAi(index)}
+                      >
+                        {lessonAiState[lessonAiKey(video, index)]?.loading ? "Generating..." : "Generate with AI"}
+                      </button>
+                      {lessonAiState[lessonAiKey(video, index)]?.error ? <span className="lesson-notes-save-status is-error" role="alert">{lessonAiState[lessonAiKey(video, index)].error}</span> : null}
+                      {lessonAiState[lessonAiKey(video, index)]?.message ? <span className="lesson-notes-save-status is-success" role="status">{lessonAiState[lessonAiKey(video, index)].message}</span> : null}
+                    </div>
+                  </div>
                   <div className="form-grid">
                     <div className="field"><label htmlFor={`videoProvider${index}`}>Video provider</label><select id={`videoProvider${index}`} value={video.provider} onChange={e=>updateVideo(index,'provider',e.target.value)}><option value="aws_cloudfront">AWS CloudFront</option><option value="bunny_stream">Bunny Stream</option>{video.provider==='youtube'?<option value="youtube">YouTube (existing)</option>:null}</select></div>
                     <div className="field"><label htmlFor={`videoTitle${index}`}>Title</label><input id={`videoTitle${index}`} value={video.title} required onChange={(event) => updateVideo(index, "title", event.target.value)} /></div>
                     <div className="field span-2"><label htmlFor={`videoUrl${index}`}>Permanent video URL</label><input id={`videoUrl${index}`} type="text" required={video.provider!=="youtube"} spellCheck={false} placeholder={video.provider==="aws_cloudfront"?`https://${cloudHost}/Course/Lesson/master.m3u8`:"https://player.mediadelivery.net/embed/..."} value={video.videoUrl} onChange={(event) => updateVideo(index, "videoUrl", event.target.value)} /></div>
+                    <div className="field"><label htmlFor={`videoDuration${index}`}>Duration (seconds)</label><input id={`videoDuration${index}`} type="number" min="0.001" step="0.001" inputMode="decimal" placeholder="Detected automatically" value={video.duration} onChange={(event) => updateVideo(index, "duration", event.target.value)} /></div>
                   </div>
                   <div className="field lesson-notes-field">
                     <div className="lesson-notes-heading">
@@ -759,12 +964,12 @@ export function AdminUploadPage() {
                       {lessonNotesStatus[lessonEditKey(video, index)] ? <span className={`lesson-notes-save-status is-${lessonNotesStatus[lessonEditKey(video, index)].type}`} role={lessonNotesStatus[lessonEditKey(video, index)].type === "error" ? "alert" : "status"}>{lessonNotesStatus[lessonEditKey(video, index)].message}</span> : null}
                     </div>
                   </div>
-                  <p role="status">{video.metadataMessage || 'Uses course thumbnails and notes unless you add lesson-specific overrides. Duration can be detected automatically.'}</p>
+                  <p role={video.metadataError ? 'alert' : 'status'}>{video.metadataMessage || 'Uses course thumbnails and notes unless you add lesson-specific overrides. Duration can be detected automatically.'}</p>
                   <details className="lesson-advanced"><summary>Advanced · optional lesson overrides</summary><div className="form-grid">
+                    <div className="field"><label htmlFor={`videoNotesUrl${index}`}>Lesson notes URL</label><input id={`videoNotesUrl${index}`} type="url" placeholder="https://..." value={video.notesUrl} onChange={(event) => updateVideo(index, "notesUrl", event.target.value)} /></div>
                     <div className="field"><label htmlFor={`videoTopic${index}`}>Topic</label><input id={`videoTopic${index}`} maxLength={80} placeholder="e.g. Prompt Engineering" value={video.topic} onChange={(event) => updateVideo(index, "topic", event.target.value)} /></div>
                     <div className="field"><label htmlFor={`videoThumbnailUrl${index}`}>Horizontal thumbnail URL</label><input id={`videoThumbnailUrl${index}`} type="url" placeholder="https://..." value={video.thumbnailUrl} onChange={(event) => updateVideo(index, "thumbnailUrl", event.target.value)} /></div>
                     <div className="field"><label htmlFor={`videoThumbnailVerticalUrl${index}`}>Vertical thumbnail URL</label><input id={`videoThumbnailVerticalUrl${index}`} type="url" placeholder="https://..." value={video.thumbnailVerticalUrl} onChange={(event) => updateVideo(index, "thumbnailVerticalUrl", event.target.value)} /></div>
-                    <div className="field span-2"><label htmlFor={`videoNotesUrl${index}`}>Lesson notes URL</label><input id={`videoNotesUrl${index}`} type="url" placeholder="https://..." value={video.notesUrl} onChange={(event) => updateVideo(index, "notesUrl", event.target.value)} /><small>This note opens only for Lesson {index + 1}. Leave blank to use the course notes.</small></div>
                     <div className="field span-2"><label htmlFor={`examplePrompt${index}`}>Example prompt</label><textarea id={`examplePrompt${index}`} placeholder="Example: Create a 30-second ad script for a local bakery using this framework." value={video.examplePrompt} onChange={(event) => updateVideo(index, "examplePrompt", event.target.value)} /></div>
                     <div className="field span-2"><label htmlFor={`videoDescription${index}`}>Description</label><textarea id={`videoDescription${index}`} value={video.description} onChange={(event) => updateVideo(index, "description", event.target.value)} /></div>
                   </div></details>

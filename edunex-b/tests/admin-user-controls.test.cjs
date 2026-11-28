@@ -1,15 +1,25 @@
 const assert = require('node:assert/strict');
 const fs = require('node:fs');
 const test = require('node:test');
+const { hasStoreBillingEvidence } = require('../services/adminBilling');
 
 const serverSource = fs.readFileSync(require.resolve('../server.js'), 'utf8');
 const userSource = fs.readFileSync(require.resolve('../models/User.js'), 'utf8');
 const actionSource = fs.readFileSync(require.resolve('../models/AdminUserAction.js'), 'utf8');
+const billingSource = fs.readFileSync(require.resolve('../services/adminBilling.js'), 'utf8');
 
 test('admin user access route is protected and revokes sessions when banning', () => {
   assert.match(serverSource, /app\.patch\('\/api\/admin\/users\/:id\/access', protectAdmin/);
   assert.match(serverSource, /if \(action === 'ban'\) \{[\s\S]*user\.activeSessionId = null;[\s\S]*user\.activeSessions = \[\];/);
   assert.match(serverSource, /if \(action === 'ban' && !reason\)/);
+});
+
+test('admin password route is protected, hashes passwords, and revokes sessions', () => {
+  assert.match(serverSource, /app\.patch\('\/api\/admin\/users\/:id\/password', protectAdmin/);
+  assert.match(serverSource, /user\.passwordHash = await bcrypt\.hash\(password, 12\)/);
+  assert.match(serverSource, /user\.activeSessionId = null;[\s\S]*user\.activeSessions = \[\];/);
+  assert.match(serverSource, /Session\.updateMany\([\s\S]*loggedOutAt: null[\s\S]*refreshTokenHash: null/);
+  assert.match(serverSource, /action: 'password_reset'/);
 });
 
 test('admin can create a learner id with bounded validated credentials', () => {
@@ -56,8 +66,36 @@ test('admin learner management exposes only the latest recorded session IP', () 
 
 test('admin user management can be scoped to tester accounts', () => {
   assert.match(serverSource, /const audience = String\(req\.query\?\.audience \|\| 'learners'\)/);
-  assert.match(serverSource, /audience === 'testers' \? \{ isTester: true \} : \{ isTester: \{ \$ne: true \} \}/);
+  assert.match(serverSource, /const userFilter = \{[\s\S]*audience === 'testers' \? \{ isTester: true \} : \{\}[\s\S]*platformUserIds \? \{ _id: \{ \$in: platformUserIds \} \} : \{\}[\s\S]*\};/);
   assert.match(serverSource, /User\.find\(userFilter\)/);
+  assert.match(serverSource, /isActive isTester testerSince testerAssignedBy testerNotes/);
+});
+
+test('admin user management reports the PhonePe provider mandate state', () => {
+  assert.match(serverSource, /phonePeSubscriptionId phonePeMandateId phonePeStatus status/);
+  assert.match(serverSource, /gateway === 'phonepe' && subscription\?\.phonePeMandateId[\s\S]*subscription\.phonePeStatus/);
+  assert.match(serverSource, /GooglePlaySubscription\.find\(\)/);
+  assert.match(serverSource, /AppleSubscription\.find\(\)/);
+  assert.match(serverSource, /provider: 'google_play'/);
+  assert.match(serverSource, /provider: 'app_store'/);
+  assert.match(serverSource, /hasStoreBillingEvidence/);
+  assert.match(billingSource, /!\['NONE', 'UNKNOWN'\]\.includes\(entitlementState\)/);
+  assert.match(serverSource, /hasStoreBillingEvidence\('app_store', appleRecord\)/);
+  assert.doesNotMatch(serverSource, /gateway === 'phonepe' && subscription\?\.phonePeMandateId\s*\? subscription\.status/);
+});
+
+test('admin ignores empty mobile-store placeholders without hiding real store history', () => {
+  assert.equal(hasStoreBillingEvidence('app_store', {
+    entitlementState: 'NONE', entitlementActive: false, productId: null,
+    originalTransactionId: null, latestTransactionId: null, lastVerifiedAt: null,
+  }), false);
+  assert.equal(hasStoreBillingEvidence('app_store', {
+    entitlementState: 'EXPIRED', entitlementActive: false, productId: 'skillomate.monthly',
+    originalTransactionId: 'apple-transaction-1',
+  }), true);
+  assert.equal(hasStoreBillingEvidence('google_play', {
+    entitlementState: 'ACTIVE', entitlementActive: true, productId: 'skillomate_premium_monthly',
+  }), true);
 });
 
 test('admin can mark learners as testers without changing learner identity', () => {
@@ -69,12 +107,25 @@ test('admin can mark learners as testers without changing learner identity', () 
   assert.match(serverSource, /isTester testerSince testerAssignedBy testerNotes/);
 });
 
+test('admin-created test accounts are persisted as testers', () => {
+  assert.match(serverSource, /const isTester = req\.body\?\.isTester === true/);
+  assert.match(serverSource, /testerSince: isTester \? new Date\(\) : null/);
+  assert.match(serverSource, /testerAssignedBy: isTester \? String\(adminSubject\) : null/);
+  assert.match(serverSource, /testerNotes: isTester \? testerNotes : null/);
+});
+
 test('tester analytics is separate from main admin analytics', () => {
   assert.match(serverSource, /app\.get\('\/api\/admin\/tester-analytics', protectAdmin/);
   assert.match(serverSource, /User\.find\(\{\s*isTester:\s*true\s*\}\)/);
   assert.match(serverSource, /testerRows = await User\.find/);
   assert.match(actionSource, /tester_enabled/);
   assert.match(actionSource, /tester_disabled/);
+});
+
+test('admin analytics includes Microsoft Clarity insights', () => {
+  assert.match(serverSource, /getClarityDashboardInsights/);
+  assert.match(serverSource, /clarity = await getClarityDashboardInsights\(\)/);
+  assert.match(serverSource, /topCourses,\s*clarity,/);
 });
 
 test('admin purchase history combines payment orders and course ownership changes', () => {

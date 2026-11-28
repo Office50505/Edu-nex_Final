@@ -1,7 +1,7 @@
 {
   "scripts": {
     "start": "expo start",
-    "android": "expo run:android",
+    "android": "expo run:android --app-id com.skillomate.app.debug",
     "ios": "expo run:ios",
     "testflight:build": "npx eas-cli@latest build --platform ios --profile testflight",
     "testflight:submit": "npx eas-cli@latest submit --platform ios --profile testflight --latest",
@@ -10,32 +10,29 @@
   "dependencies": {
     "@expo/vector-icons": "^15.0.2",
     "@react-native-async-storage/async-storage": "2.2.0",
-    "expo": "~57.0.33",
-    "expo-asset": "~57.0.21",
-    "expo-blur": "~57.0.3",
-    "expo-constants": "~57.0.24",
+    "expo": "~57.0.27",
+    "expo-asset": "~57.0.19",
+    "expo-constants": "~57.0.21",
     "expo-file-system": "~57.0.6",
     "expo-font": "~57.0.3",
-    "expo-image-manipulator": "~57.0.22",
-    "expo-image-picker": "~57.0.21",
+    "expo-image-manipulator": "~57.0.21",
+    "expo-image-picker": "~57.0.20",
     "expo-print": "~57.0.2",
     "expo-screen-capture": "~57.0.4",
     "expo-secure-store": "~57.0.4",
-    "expo-sharing": "~57.0.26",
+    "expo-sharing": "~57.0.22",
     "expo-video": "~57.0.5",
     "react": "19.2.3",
     "react-native": "0.86.3",
     "react-native-iap": "^14.7.20",
     "react-native-nitro-modules": "^0.35.10",
-    "react-native-pager-view": "8.0.2",
-    "react-native-reanimated": "4.5.1",
     "react-native-safe-area-context": "~5.7.0",
-    "react-native-webview": "13.16.1",
-    "react-native-worklets": "0.10.1"
+    "react-native-webview": "13.16.1"
   },
   "devDependencies": {
     "@babel/core": "^7.24.0",
     "@react-native-community/cli": "^20.2.0",
+    "@react-native/metro-config": "^0.86.3",
     "babel-preset-expo": "^57.0.11"
   },
   "overrides": {

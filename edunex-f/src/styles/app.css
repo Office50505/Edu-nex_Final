@@ -562,7 +562,6 @@ html:not([data-theme="light"]) .brand-logo-image-light {
   flex-shrink: 0 !important;
 }
 
-.enx-nav-theme-toggle,
 .enx-mobile-report-toggle {
   width: 36px !important;
   height: 36px !important;
@@ -576,12 +575,6 @@ html:not([data-theme="light"]) .brand-logo-image-light {
   color: var(--text2, #9ca3af) !important;
   cursor: pointer !important;
   transition: color .2s, border-color .2s, background .2s !important;
-}
-
-.enx-nav-theme-toggle:hover {
-  border-color: rgba(197, 139, 42, .38) !important;
-  background: rgba(197, 139, 42, .08) !important;
-  color: var(--cyan, #C58B2A) !important;
 }
 
 .enx-mobile-report-toggle:hover,
@@ -3666,6 +3659,31 @@ html:has(.enx-page-loading) .enx-nav-hamburger span {
   -webkit-overflow-scrolling: touch;
 }
 
+.react-page-root[data-page="index.html"] .hero-carousel-shell {
+  max-width: min(100%, 1520px) !important;
+  margin-left: auto !important;
+  margin-right: auto !important;
+  padding-left: clamp(20px, 4vw, 56px) !important;
+  padding-right: clamp(20px, 4vw, 56px) !important;
+}
+
+.react-page-root[data-page="index.html"] .hero-carousel-track.is-static {
+  justify-content: center !important;
+}
+
+.react-page-root[data-page="index.html"] .hero-carousel-track.is-static::before,
+.react-page-root[data-page="index.html"] .hero-carousel-track.is-static::after {
+  display: none !important;
+}
+
+.react-page-root[data-page="index.html"] .hero-carousel-track.is-static .hero-course-card {
+  scroll-snap-align: center;
+}
+
+.react-page-root[data-page="index.html"] .hero-carousel-track.is-static {
+  min-width: 0;
+}
+
 .react-page-root[data-page="index.html"] .hero-carousel-viewport::-webkit-scrollbar {
   display: none;
 }
@@ -4002,6 +4020,20 @@ html[data-theme="light"] .react-page-root .lp-prefix {
   height: auto !important;
   border-radius: 16px !important;
   border: 1px solid rgba(255,255,255,.08);
+  background: #000 !important;
+}
+
+.react-page-root[data-page="videos.html"] :where(
+  #playerFrame,
+  #playerFrame > iframe,
+  #playerFrame > video,
+  #playerFrame .custom-video-player,
+  #playerFrame .custom-video-player > iframe,
+  #playerFrame .custom-video-player > video,
+  #playerFrame .sm-player,
+  #playerFrame .sm-player > video
+) {
+  background-color: #000 !important;
 }
 
 .react-page-root[data-page="videos.html"] .custom-video-controls {
@@ -4072,9 +4104,16 @@ html[data-theme="light"] .react-page-root .lp-prefix {
   height: 100vh !important;
   max-width: none !important;
   aspect-ratio: auto !important;
+  border: 0 !important;
   border-radius: 0 !important;
+  background: #000 !important;
+  box-shadow: none !important;
   touch-action: pan-y !important;
   overscroll-behavior: none !important;
+}
+
+.react-page-root[data-page="videos.html"] #playerFrame:fullscreen::backdrop {
+  background: #000;
 }
 
 .react-page-root[data-page="videos.html"] #playerFrame:-webkit-full-screen {
@@ -4082,7 +4121,10 @@ html[data-theme="light"] .react-page-root .lp-prefix {
   height: 100vh !important;
   max-width: none !important;
   aspect-ratio: auto !important;
+  border: 0 !important;
   border-radius: 0 !important;
+  background: #000 !important;
+  box-shadow: none !important;
   touch-action: pan-y !important;
   overscroll-behavior: none !important;
 }
@@ -4123,6 +4165,8 @@ body.has-edunex-player-fullscreen #nai-float-btn {
   aspect-ratio: auto !important;
   border: 0 !important;
   border-radius: 0 !important;
+  background: #000 !important;
+  box-shadow: none !important;
   touch-action: pan-y !important;
   overscroll-behavior: none !important;
 }
@@ -4826,6 +4870,645 @@ html[data-theme="light"] .enx-footer :where(.enx-footer-links a, .enx-footer-cta
 html[data-theme="light"] .enx-footer .enx-footer-cta,
 html[data-theme="light"] .enx-footer .enx-footer-support a {
   background: #FFFFFF !important;
+}
+
+.react-page-root[data-page="dashboard.html"] .rec-card.is-trial-locked {
+  border-color: rgba(197, 139, 42, .48);
+  cursor: default;
+}
+
+.react-page-root[data-page="dashboard.html"] .rec-card.is-trial-locked:hover {
+  transform: none;
+  box-shadow: none;
+}
+
+.react-page-root[data-page="dashboard.html"] .rec-card.is-trial-locked .rec-thumb {
+  filter: blur(5px) brightness(.42);
+  transform: scale(1.04);
+}
+
+.react-page-root[data-page="dashboard.html"] .rec-lock-badge {
+  position: absolute;
+  z-index: 3;
+  inset: 50% 14px auto;
+  min-height: 38px;
+  padding: 9px 12px;
+  border: 1px solid #C58B2A;
+  border-radius: 10px;
+  background: rgba(5, 5, 5, .9);
+  color: #FFFFFF;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: .7rem;
+  font-weight: 800;
+  line-height: 1.2;
+  text-align: center;
+  transform: translateY(-50%);
+}
+
+.react-page-root[data-page="dashboard.html"] .rec-view-course--locked {
+  border-color: rgba(197, 139, 42, .55);
+  background: rgba(197, 139, 42, .14);
+  color: #E5B85B;
+  cursor: not-allowed;
+}
+
+/* Final mobile home hero ordering: copy, CTAs, video, moving strip. */
+@media (max-width: 900px) {
+  .react-page-root[data-page="index.html"] .learning-hero {
+    display: flex !important;
+    flex-direction: column !important;
+    padding-top: 34px !important;
+    overflow: hidden !important;
+  }
+  .react-page-root[data-page="index.html"] .learning-hero-copy {
+    order: 1 !important;
+    margin-top: 0 !important;
+  }
+  .react-page-root[data-page="index.html"] .learning-hero-actions {
+    order: 2 !important;
+  }
+  .react-page-root[data-page="index.html"] .home-hero-video-shell {
+    order: 3 !important;
+    flex: 0 0 auto !important;
+  }
+  .react-page-root[data-page="index.html"] .hero-carousel-shell {
+    order: 4 !important;
+    margin-top: 20px !important;
+  }
+}
+
+@media (max-width: 700px) {
+  .react-page-root[data-page="index.html"] .learning-hero {
+    padding-top: 28px !important;
+  }
+  .react-page-root[data-page="index.html"] .learning-hero-copy {
+    margin-top: 0 !important;
+    padding-inline: 18px !important;
+  }
+  .react-page-root[data-page="index.html"] .learning-hero-label {
+    margin-bottom: 14px !important;
+    white-space: normal !important;
+  }
+  .react-page-root[data-page="index.html"] .learning-hero h1 {
+    font-size: clamp(32px, 10vw, 44px) !important;
+    line-height: 1.08 !important;
+  }
+  .react-page-root[data-page="index.html"] .learning-hero h1 span {
+    white-space: normal !important;
+  }
+  .react-page-root[data-page="index.html"] .learning-hero-copy > p {
+    max-width: 360px !important;
+    margin-top: 16px !important;
+    font-size: 15px !important;
+    line-height: 1.55 !important;
+  }
+  .react-page-root[data-page="index.html"] .learning-hero-actions {
+    display: grid !important;
+    grid-template-columns: 1fr !important;
+    width: min(100%, 390px) !important;
+    margin: 18px auto 0 !important;
+    padding-inline: 18px !important;
+  }
+  .react-page-root[data-page="index.html"] .home-hero-video-shell {
+    width: calc(100% - 32px) !important;
+    margin: 22px auto 0 !important;
+    border-radius: 18px !important;
+    aspect-ratio: 16 / 9 !important;
+  }
+  .react-page-root[data-page="index.html"] .hero-carousel-shell {
+    width: 100% !important;
+    margin: 20px 0 0 !important;
+    padding: 0 !important;
+  }
+}
+/* EOF mobile home hero override */
+@media (max-width: 900px) {
+  .react-page-root[data-page="index.html"] .learning-hero {
+    display: flex !important;
+    flex-direction: column !important;
+    padding-top: 34px !important;
+    overflow: hidden !important;
+  }
+  .react-page-root[data-page="index.html"] .learning-hero-copy {
+    order: 1 !important;
+    margin-top: 0 !important;
+  }
+  .react-page-root[data-page="index.html"] .learning-hero-actions {
+    order: 2 !important;
+  }
+  .react-page-root[data-page="index.html"] .home-hero-video-shell {
+    order: 3 !important;
+    flex: 0 0 auto !important;
+  }
+  .react-page-root[data-page="index.html"] .hero-carousel-shell {
+    order: 4 !important;
+    margin-top: 20px !important;
+  }
+}
+
+@media (max-width: 700px) {
+  .react-page-root[data-page="index.html"] .learning-hero {
+    padding-top: 28px !important;
+  }
+  .react-page-root[data-page="index.html"] .learning-hero-copy {
+    margin-top: 0 !important;
+    padding-inline: 18px !important;
+  }
+  .react-page-root[data-page="index.html"] .learning-hero-label {
+    margin-bottom: 14px !important;
+    white-space: normal !important;
+  }
+  .react-page-root[data-page="index.html"] .learning-hero h1 {
+    font-size: clamp(32px, 10vw, 44px) !important;
+    line-height: 1.08 !important;
+  }
+  .react-page-root[data-page="index.html"] .learning-hero h1 span {
+    white-space: normal !important;
+  }
+  .react-page-root[data-page="index.html"] .learning-hero-copy > p {
+    max-width: 360px !important;
+    margin-top: 16px !important;
+    font-size: 15px !important;
+    line-height: 1.55 !important;
+  }
+  .react-page-root[data-page="index.html"] .learning-hero-actions {
+    display: grid !important;
+    grid-template-columns: 1fr !important;
+    width: min(100%, 390px) !important;
+    margin: 18px auto 0 !important;
+    padding-inline: 18px !important;
+  }
+  .react-page-root[data-page="index.html"] .home-hero-video-shell {
+    width: calc(100% - 32px) !important;
+    margin: 22px auto 0 !important;
+    border-radius: 18px !important;
+    aspect-ratio: 16 / 9 !important;
+  }
+  .react-page-root[data-page="index.html"] .hero-carousel-shell {
+    width: 100% !important;
+    margin: 20px 0 0 !important;
+    padding: 0 !important;
+  }
+}
+
+/* Final mobile home hero ordering: copy, CTAs, video, moving strip. */
+@media (max-width: 900px) {
+  .react-page-root[data-page="index.html"] .learning-hero {
+    display: flex !important;
+    flex-direction: column !important;
+    padding-top: 34px !important;
+    overflow: hidden !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-copy {
+    order: 1 !important;
+    margin-top: 0 !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-actions {
+    order: 2 !important;
+  }
+
+  .react-page-root[data-page="index.html"] .home-hero-video-shell {
+    order: 3 !important;
+    flex: 0 0 auto !important;
+  }
+
+  .react-page-root[data-page="index.html"] .hero-carousel-shell {
+    order: 4 !important;
+    margin-top: 20px !important;
+  }
+}
+
+@media (max-width: 700px) {
+  .react-page-root[data-page="index.html"] .learning-hero {
+    padding-top: 28px !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-copy {
+    margin-top: 0 !important;
+    padding-inline: 18px !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-label {
+    margin-bottom: 14px !important;
+    white-space: normal !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero h1 {
+    font-size: clamp(32px, 10vw, 44px) !important;
+    line-height: 1.08 !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero h1 span {
+    white-space: normal !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-copy > p {
+    max-width: 360px !important;
+    margin-top: 16px !important;
+    font-size: 15px !important;
+    line-height: 1.55 !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-actions {
+    display: grid !important;
+    grid-template-columns: 1fr !important;
+    width: min(100%, 390px) !important;
+    margin: 18px auto 0 !important;
+    padding-inline: 18px !important;
+  }
+
+  .react-page-root[data-page="index.html"] .home-hero-video-shell {
+    width: calc(100% - 32px) !important;
+    margin: 22px auto 0 !important;
+    border-radius: 18px !important;
+    aspect-ratio: 16 / 9 !important;
+  }
+
+  .react-page-root[data-page="index.html"] .hero-carousel-shell {
+    width: 100% !important;
+    margin: 20px 0 0 !important;
+    padding: 0 !important;
+  }
+}
+
+/* Final mobile home hero ordering: copy, CTAs, video, moving strip. */
+@media (max-width: 900px) {
+  .react-page-root[data-page="index.html"] .learning-hero {
+    display: flex !important;
+    flex-direction: column !important;
+    padding-top: 34px !important;
+    overflow: hidden !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-copy {
+    order: 1 !important;
+    margin-top: 0 !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-actions {
+    order: 2 !important;
+  }
+
+  .react-page-root[data-page="index.html"] .home-hero-video-shell {
+    order: 3 !important;
+    flex: 0 0 auto !important;
+  }
+
+  .react-page-root[data-page="index.html"] .hero-carousel-shell {
+    order: 4 !important;
+    margin-top: 20px !important;
+  }
+}
+
+@media (max-width: 700px) {
+  .react-page-root[data-page="index.html"] .learning-hero {
+    padding-top: 28px !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-copy {
+    margin-top: 0 !important;
+    padding-inline: 18px !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-label {
+    margin-bottom: 14px !important;
+    white-space: normal !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero h1 {
+    font-size: clamp(32px, 10vw, 44px) !important;
+    line-height: 1.08 !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero h1 span {
+    white-space: normal !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-copy > p {
+    max-width: 360px !important;
+    margin-top: 16px !important;
+    font-size: 15px !important;
+    line-height: 1.55 !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-actions {
+    display: grid !important;
+    grid-template-columns: 1fr !important;
+    width: min(100%, 390px) !important;
+    margin: 18px auto 0 !important;
+    padding-inline: 18px !important;
+  }
+
+  .react-page-root[data-page="index.html"] .home-hero-video-shell {
+    width: calc(100% - 32px) !important;
+    margin: 22px auto 0 !important;
+    border-radius: 18px !important;
+    aspect-ratio: 16 / 9 !important;
+  }
+
+  .react-page-root[data-page="index.html"] .hero-carousel-shell {
+    width: 100% !important;
+    margin: 20px 0 0 !important;
+    padding: 0 !important;
+  }
+}
+
+/* Final mobile home hero ordering: copy, CTAs, video, moving strip. */
+@media (max-width: 900px) {
+  .react-page-root[data-page="index.html"] .learning-hero {
+    display: flex !important;
+    flex-direction: column !important;
+    padding-top: 34px !important;
+    overflow: hidden !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-copy {
+    order: 1 !important;
+    margin-top: 0 !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-actions {
+    order: 2 !important;
+  }
+
+  .react-page-root[data-page="index.html"] .home-hero-video-shell {
+    order: 3 !important;
+    flex: 0 0 auto !important;
+  }
+
+  .react-page-root[data-page="index.html"] .hero-carousel-shell {
+    order: 4 !important;
+    margin-top: 20px !important;
+  }
+}
+
+@media (max-width: 700px) {
+  .react-page-root[data-page="index.html"] .learning-hero {
+    padding-top: 28px !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-copy {
+    margin-top: 0 !important;
+    padding-inline: 18px !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-label {
+    margin-bottom: 14px !important;
+    white-space: normal !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero h1 {
+    font-size: clamp(32px, 10vw, 44px) !important;
+    line-height: 1.08 !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero h1 span {
+    white-space: normal !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-copy > p {
+    max-width: 360px !important;
+    margin-top: 16px !important;
+    font-size: 15px !important;
+    line-height: 1.55 !important;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-actions {
+    display: grid !important;
+    grid-template-columns: 1fr !important;
+    width: min(100%, 390px) !important;
+    margin: 18px auto 0 !important;
+    padding-inline: 18px !important;
+  }
+
+  .react-page-root[data-page="index.html"] .home-hero-video-shell {
+    width: calc(100% - 32px) !important;
+    margin: 22px auto 0 !important;
+    border-radius: 18px !important;
+    aspect-ratio: 16 / 9 !important;
+  }
+
+  .react-page-root[data-page="index.html"] .hero-carousel-shell {
+    width: 100% !important;
+    margin: 20px 0 0 !important;
+    padding: 0 !important;
+  }
+}
+
+/* Home: mobile-first CTA, video, then moving lesson strip. */
+.react-page-root[data-page="index.html"] .home-hero-video-shell {
+  position: relative;
+  z-index: 3;
+  width: min(920px, calc(100% - 32px));
+  margin: clamp(20px, 4vw, 34px) auto 0;
+  overflow: hidden;
+  border: 1px solid rgba(197, 139, 42, .35);
+  border-radius: 24px;
+  background: #050505;
+  box-shadow: 0 22px 60px rgba(0, 0, 0, .32), 0 0 34px rgba(197, 139, 42, .12);
+  aspect-ratio: 16 / 9;
+  cursor: pointer;
+}
+
+.react-page-root[data-page="index.html"] .home-hero-video {
+  display: block;
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+  background: #000;
+}
+
+.react-page-root[data-page="index.html"] .home-hero-mute-button,
+.react-page-root[data-page="index.html"] .home-hero-play-button {
+  position: absolute;
+  z-index: 5;
+  display: inline-grid;
+  place-items: center;
+  border: 1px solid rgba(255, 255, 255, .32);
+  background: rgba(0, 0, 0, .58);
+  color: #fff;
+  backdrop-filter: blur(12px);
+  cursor: pointer;
+  transition: transform .18s ease, background .18s ease, border-color .18s ease;
+}
+
+.react-page-root[data-page="index.html"] .home-hero-mute-button {
+  top: 14px;
+  right: 14px;
+  width: 42px;
+  height: 42px;
+  border-radius: 999px;
+}
+
+.react-page-root[data-page="index.html"] .home-hero-mute-button:hover,
+.react-page-root[data-page="index.html"] .home-hero-play-button:hover {
+  transform: translateY(-1px);
+  border-color: rgba(197, 139, 42, .72);
+  background: rgba(0, 0, 0, .72);
+}
+
+.react-page-root[data-page="index.html"] .home-hero-mute-button svg {
+  width: 20px;
+  height: 20px;
+  fill: none;
+  stroke: currentColor;
+}
+
+.react-page-root[data-page="index.html"] .home-hero-play-button {
+  inset: 50% auto auto 50%;
+  width: 58px;
+  height: 58px;
+  border-radius: 999px;
+  transform: translate(-50%, -50%);
+  font-size: 22px;
+  padding-left: 4px;
+}
+
+.react-page-root[data-page="index.html"] .home-hero-play-button:hover {
+  transform: translate(-50%, calc(-50% - 1px));
+}
+
+.react-page-root[data-page="index.html"] .hero-carousel-shell {
+  margin-top: clamp(24px, 4vw, 44px);
+}
+
+@media (max-width: 720px) {
+  .react-page-root[data-page="index.html"] .learning-hero {
+    padding-top: 34px;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-copy {
+    padding-inline: 20px;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero h1 {
+    font-size: clamp(39px, 11.5vw, 56px);
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero h1 span {
+    white-space: normal;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-copy > p {
+    margin-top: 18px;
+    font-size: 17px;
+    line-height: 1.55;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-actions {
+    display: grid;
+    grid-template-columns: 1fr;
+    width: min(100%, 420px);
+    margin-top: 22px;
+    padding-inline: 20px;
+  }
+
+  .react-page-root[data-page="index.html"] .learning-hero-actions :where(.hero-cta-primary, .hero-cta-secondary) {
+    width: 100%;
+    min-height: 54px;
+    border-radius: 16px;
+  }
+
+  .react-page-root[data-page="index.html"] .home-hero-video-shell {
+    width: calc(100% - 28px);
+    border-radius: 18px;
+    margin-top: 22px;
+  }
+
+  .react-page-root[data-page="index.html"] .hero-carousel-viewport {
+    padding-inline: max(14px, calc((100vw - 360px) / 2));
+  }
+
+  .react-page-root[data-page="index.html"] .hero-course-card {
+    --hero-card-width: min(78vw, 330px);
+  }
+}
+
+/* Course catalogue: trial users can preview only the first course until renewal/access upgrades. */
+.react-page-root[data-page="courses.html"] .courses-grid {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 280px), 1fr));
+}
+
+.react-page-root[data-page="courses.html"] .course-card.is-trial-locked {
+  cursor: default;
+  position: relative;
+}
+
+.react-page-root[data-page="courses.html"] .course-card.is-trial-locked .course-thumb,
+.react-page-root[data-page="courses.html"] .course-card.is-trial-locked .course-body > :not(.course-card-actions) {
+  filter: blur(4px);
+  opacity: .62;
+}
+
+.react-page-root[data-page="courses.html"] .course-card.is-trial-locked .course-card-actions {
+  position: relative;
+  z-index: 4;
+}
+
+.react-page-root[data-page="courses.html"] .course-card.is-trial-locked .course-lock-badge {
+  position: absolute;
+  left: 14px;
+  right: 14px;
+  bottom: 14px;
+  z-index: 3;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 38px;
+  padding: 0 14px;
+  border-radius: 999px;
+  background: rgba(0, 0, 0, .74);
+  border: 1px solid rgba(197, 139, 42, .5);
+  color: #fff;
+  font-size: 12px;
+  font-weight: 800;
+  letter-spacing: .01em;
+  backdrop-filter: blur(10px);
+}
+
+.react-page-root[data-page="courses.html"] .course-card.is-trial-locked .btn-trial:disabled {
+  cursor: not-allowed;
+  opacity: .72;
+  background: rgba(197, 139, 42, .45) !important;
+  border-color: rgba(197, 139, 42, .3) !important;
+}
+
+@media (max-width: 720px) {
+  .react-page-root[data-page="courses.html"] .search-section,
+  .react-page-root[data-page="courses.html"] .curriculum-section,
+  .react-page-root[data-page="courses.html"] .path-section {
+    overflow-x: hidden;
+  }
+
+  .react-page-root[data-page="courses.html"] .container {
+    width: min(100% - 28px, 1180px);
+  }
+
+  .react-page-root[data-page="courses.html"] .search-bar-wrap,
+  .react-page-root[data-page="courses.html"] .search-input-wrap {
+    width: 100%;
+    max-width: none;
+  }
+
+  .react-page-root[data-page="courses.html"] .courses-grid {
+    display: grid;
+    grid-template-columns: 1fr;
+    gap: 18px;
+  }
+
+  .react-page-root[data-page="courses.html"] .course-card {
+    width: 100%;
+    max-width: 440px;
+    margin-inline: auto;
+  }
+
+  .react-page-root[data-page="courses.html"] .course-card-actions {
+    grid-template-columns: 1fr auto;
+  }
 }
 
 /* Mobile course player: an immersive, vertical lecture flow with the existing brand palette. */
@@ -8251,6 +8934,41 @@ html[data-theme="light"] .react-page-root[data-page="index.html"] .continue-lear
   grid-template-columns: repeat(4, minmax(0, 1fr));
 }
 
+.react-page-root[data-page="index.html"] .watched-course-rows,
+.react-page-root[data-page="index.html"] .watched-course-row {
+  display: grid;
+  gap: 14px;
+}
+
+.react-page-root[data-page="index.html"] .watched-course-rows {
+  gap: 28px;
+}
+
+.react-page-root[data-page="index.html"] .watched-row-heading {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 12px;
+  padding-bottom: 8px;
+  border-bottom: 1px solid rgba(148, 163, 184, .24);
+}
+
+.react-page-root[data-page="index.html"] .watched-row-heading strong {
+  color: #0F172A;
+  font-size: .94rem;
+  font-weight: 850;
+}
+
+.react-page-root[data-page="index.html"] .watched-row-heading small {
+  color: #64748B;
+  font-size: .72rem;
+  font-weight: 750;
+}
+
+html:not([data-theme="light"]) .react-page-root[data-page="index.html"] .watched-row-heading strong {
+  color: #F8FAFC;
+}
+
 .react-page-root[data-page="index.html"] .watched-card {
   min-width: 0;
   padding: 0;
@@ -8290,9 +9008,16 @@ html[data-theme="light"] .react-page-root[data-page="index.html"] .continue-lear
 }
 
 .react-page-root[data-page="index.html"] .watched-card em {
-  margin-top: 4px;
   color: #64748B;
   font-size: .72rem;
+}
+
+.react-page-root[data-page="index.html"] .watched-card-meta {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 4px 10px;
+  margin-top: 4px;
 }
 
 .react-page-root[data-page="index.html"] .watched-empty {
@@ -9184,7 +9909,8 @@ html[data-theme="light"] :where(.navbar .enx-icon, .premium-site-nav .enx-icon, 
     order: 3 !important;
     width: 100% !important;
     margin: 20px 0 18px !important;
-    padding: 0 !important;
+    padding-left: 16px !important;
+    padding-right: 16px !important;
   }
 
   .react-page-root[data-page="index.html"] .hero-carousel-viewport {

@@ -1,30 +1,60 @@
 const Order = require('../models/Order');
+const Onboarding = require('../models/OnboardingSession');
 const Subscription = require('../models/Subscription');
 const SubscriptionEvent = require('../models/SubscriptionEvent');
 const User = require('../models/User');
 const phonePeService = require('../services/phonePeService');
 const phonePeEventClaims = require('../services/phonePeEventClaims');
-const { isPhonePeEnabled, isPhonePeNewPaymentsEnabled } = require('../services/phonePePolicy');
+const { isPhonePeEnabled, isPhonePeNewPaymentsEnabled, isPhonePeNewPaymentsSwitchEnabled } = require('../services/phonePePolicy');
 const paymentModes = require('../services/paymentMode');
 const { resolveSubscriptionAccess } = require('../services/subscriptionAccess');
+const { loadAccountEntitlement } = require('../services/accountEntitlement');
 const { activeCourseEntitlements } = require('../services/courseAccess');
 const { hasUsedIntroTrial } = require('../services/trialEligibility');
 
 const isProduction = process.env.NODE_ENV === 'production';
 const paymentGatewayMode = String(process.env.PAYMENT_GATEWAY_MODE || 'phonepe').trim().toLowerCase();
 const merchantId = process.env.PHONEPE_MERCHANT_ID || process.env.PHONEPE_CLIENT_ID || 'your_merchant_id';
-const trialAmountPaise = Number(process.env.TRIAL_AMOUNT_PAISE || 100);
-const trialDurationHours = Number(process.env.TRIAL_DURATION_HOURS || 24);
 const trialAccessDurationHours = Number(process.env.TRIAL_ACCESS_DURATION_HOURS || process.env.TRIAL_ACCESS_HOURS || 26);
-const subscriptionAmountPaise = Number(process.env.SUBSCRIPTION_AMOUNT_PAISE || 50000);
 const frontendOrigin = (process.env.FRONTEND_ORIGIN || '').replace(/\/$/, '');
 const frontendDashboardUrl = process.env.FRONTEND_DASHBOARD_URL || (frontendOrigin ? `${frontendOrigin}/courses.html` : '/courses.html');
 const frontendPaymentSuccessUrl = process.env.FRONTEND_PAYMENT_SUCCESS_URL || (frontendOrigin ? `${frontendOrigin}/payment.html?payment=success` : '/payment.html?payment=success');
 const frontendPaymentFailedUrl = process.env.FRONTEND_PAYMENT_FAILED_URL || (frontendOrigin ? `${frontendOrigin}/payment.html?status=failed` : '/payment.html?status=failed');
+const allowedCheckoutOrigins = new Set([
+  'https://skillomate.in',
+  'https://www.skillomate.in',
+  frontendOrigin,
+  ...String(process.env.FRONTEND_ORIGINS || '')
+    .split(',')
+    .map((origin) => origin.trim().replace(/\/+$/, ''))
+    .filter(Boolean),
+].filter(Boolean));
+const marketingPaymentReturnPath = '/static-pages/skillomate-ai-influencer-courseweb/index.html?payment=return#paywall';
+const marketingPaymentReturnUrl = process.env.MARKETING_PAYMENT_RETURN_URL
+  || process.env.MARKETING_CHECKOUT_RETURN_URL
+  || (isProduction ? `https://skillomate.in${marketingPaymentReturnPath}` : (frontendOrigin ? `${frontendOrigin}${marketingPaymentReturnPath}` : marketingPaymentReturnPath));
 const simulatedPaymentModes = ['simulated', 'simulation', 'mock', 'local'];
+const defaultPendingCheckoutExpirySeconds = isProduction ? 20 * 60 : 30;
 
 function isSimulatedPaymentEnabled() {
   return !isProduction && simulatedPaymentModes.includes(paymentGatewayMode);
+}
+
+function pendingCheckoutExpiryMs() {
+  const seconds = Number(process.env.PHONEPE_PENDING_CHECKOUT_EXPIRY_SECONDS || defaultPendingCheckoutExpirySeconds);
+  return Math.max(15, Math.min(Number.isFinite(seconds) ? seconds : defaultPendingCheckoutExpirySeconds, 20 * 60)) * 1000;
+}
+
+function isPendingCheckoutExpired(order, now = Date.now()) {
+  if (!order?.createdAt) return false;
+  const createdAt = new Date(order.createdAt).getTime();
+  return Number.isFinite(createdAt) && now - createdAt >= pendingCheckoutExpiryMs();
+}
+
+async function expireStaleOneTimeOrder(order) {
+  if (!order || order.status !== 'pending' || !isPendingCheckoutExpired(order)) return false;
+  await applyFailedPayment(order, { state: 'EXPIRED' });
+  return true;
 }
 
 function withQueryParams(url, params = {}) {
@@ -46,14 +76,68 @@ function withQueryParams(url, params = {}) {
   return parsed.toString();
 }
 
+function canonicalMarketingReturnUrl(value) {
+  const candidate = value || marketingPaymentReturnUrl;
+  try {
+    const parsed = new URL(candidate, frontendOrigin || 'https://skillomate.in');
+    if (parsed.hostname === 'api.skillomate.in') {
+      parsed.protocol = 'https:';
+      parsed.hostname = 'skillomate.in';
+      parsed.port = '';
+    }
+    if (parsed.pathname === '/static-pages/skillomate-ai-influencer-courseweb/'
+      || parsed.pathname === '/static-pages/skillomate-ai-influencer-courseweb') {
+      parsed.pathname = '/static-pages/skillomate-ai-influencer-courseweb/index.html';
+    }
+    if (!parsed.searchParams.has('payment')) parsed.searchParams.set('payment', 'return');
+    if (!parsed.hash) parsed.hash = '#paywall';
+    return parsed.toString();
+  } catch {
+    return marketingPaymentReturnUrl;
+  }
+}
+
+function paymentSuccessUrlForOrder(order) {
+  if (order?.orderType === 'one_time_access') return canonicalMarketingReturnUrl(order.checkoutReturnUrl);
+  if (order?.checkoutReturnUrl) return order.checkoutReturnUrl;
+  return frontendPaymentSuccessUrl;
+}
+
+async function paymentSuccessRedirectUrlForOrder(order) {
+  if (order?.orderType !== 'one_time_access' || order.status !== 'paid') return paymentSuccessUrlForOrder(order);
+  const subscription = order.subscription
+    ? await Subscription.findById(order.subscription)
+    : await Subscription.findOne({ user: order.user });
+  if (!resolveSubscriptionAccess(subscription, {}).active) return paymentSuccessUrlForOrder(order);
+
+  const code = crypto.randomBytes(32).toString('hex');
+  const result = await Onboarding.updateOne(
+    { _id: order.user, completedAt: null },
+    {
+      $set: {
+        handoffHash: crypto.createHash('sha256').update(code).digest('hex'),
+        handoffExpiresAt: new Date(Date.now() + 5 * 60 * 1000),
+      },
+    }
+  );
+  if (!result.matchedCount) return paymentSuccessUrlForOrder(order);
+  const signupUrl = frontendOrigin ? `${frontendOrigin}/signup` : '/signup';
+  return `${signupUrl}#onboarding=${encodeURIComponent(code)}`;
+}
+
+function paymentFailedUrlForOrder(order) {
+  if (order?.orderType === 'one_time_access') return canonicalMarketingReturnUrl(order.checkoutReturnUrl);
+  if (order?.checkoutReturnUrl) return order.checkoutReturnUrl;
+  return frontendPaymentFailedUrl;
+}
+
 function safeCheckoutReturnUrl(value) {
   const raw = String(value || '').trim();
   if (!raw) return null;
   try {
     const parsed = new URL(raw, frontendOrigin || 'http://localhost');
     if (frontendOrigin) {
-      const allowed = new URL(frontendOrigin);
-      if (parsed.origin !== allowed.origin) return null;
+      if (!allowedCheckoutOrigins.has(parsed.origin)) return null;
     } else if (!raw.startsWith('/')) {
       return null;
     }
@@ -94,6 +178,10 @@ function addMonths(date, months) {
   return result;
 }
 
+function addDays(date, days) {
+  return new Date(date.getTime() + days * 24 * 60 * 60 * 1000);
+}
+
 function hasValidAccess(status, trialExpiresAt, currentPeriodEnd, now = new Date()) {
   const normalized = String(status || '').toLowerCase();
   if (['trial', '1rs trial'].includes(normalized)) {
@@ -124,7 +212,7 @@ function extractWebhookPayload(req) {
 }
 
 function getWebhookData(payload) {
-  return payload.data || payload.response || payload;
+  return payload.payload || payload.data || payload.response || payload;
 }
 
 function getEventName(payload) {
@@ -240,12 +328,58 @@ async function createTrialSubscription({ userId, order, mandateId, metadata }) {
 }
 
 async function applySuccessfulPayment(order, status) {
+  if (order.orderType === 'one_time_access' && status.amount !== order.totalAmount) {
+    throw new Error('PhonePe payment amount did not match the order.');
+  }
   order.status = 'paid';
   order.paidAt = order.paidAt || new Date();
   order.phonePeTransactionId = status.transactionId;
   order.phonePePaymentInstrument = status.paymentInstrument;
   order.phonePeCustomerId = extractPhonePeCustomerId(status.raw?.data || status.raw) || order.phonePeCustomerId;
   order.phonePeMerchantSubscriptionId = status.merchantSubscriptionId || order.phonePeMerchantSubscriptionId;
+  if (order.orderType === 'one_time_access') {
+    const now = order.paidAt;
+    const accessUntil = addDays(now, phonePeService.oneTimeAccessDays);
+    const subscription = await Subscription.findOneAndUpdate(
+      { user: order.user },
+      {
+        $setOnInsert: { user: order.user, phonePeMerchantId: merchantId, createdAt: now },
+        $set: {
+          gateway: 'phonepe',
+          status: 'subscribed',
+          subscriptionType: 'monthly',
+          frequency: 'once',
+          amount: order.totalAmount,
+          trialExpiresAt: null,
+          currentPeriodStart: now,
+          currentPeriodEnd: accessUntil,
+          nextBillingAt: null,
+          phonePeSubscriptionId: null,
+          phonePeMandateId: null,
+          cancelledAt: null,
+        },
+      },
+      { new: true, upsert: true, setDefaultsOnInsert: true }
+    );
+    await Order.findByIdAndUpdate(order._id, { subscription: subscription._id });
+    await User.findByIdAndUpdate(order.user, {
+      subscriptionStatus: 'subscribed',
+      subscriptionExpiry: accessUntil,
+      subscriptionId: subscription._id,
+    });
+    await createSubscriptionEventOnce({
+      subscription: subscription._id,
+      user: order.user,
+      event: 'PAYMENT_SUCCESS',
+      amount: order.totalAmount,
+      phonePeTransactionId: order.phonePeTransactionId,
+      phonePeMerchantTransactionId: order.phonePeMerchantTransactionId,
+      metadata: { paymentType: 'one_time_access' },
+    });
+    await order.save();
+    return;
+  }
+
   await order.save();
 
   if (order.orderType === 'trial_charge' || order.orderType === 'mandate_setup') {
@@ -291,37 +425,53 @@ async function applySuccessfulPayment(order, status) {
 }
 
 async function applyFailedPayment(order, status = {}) {
+  if (order.status === 'paid') return;
   order.status = 'failed';
   order.phonePeTransactionId = status.transactionId || order.phonePeTransactionId;
   await order.save();
+}
+
+async function reconcileOneTimeOrder(order) {
+  if (order.status !== 'pending') return order.status;
+  const status = await phonePeService.verifyPaymentStatus(order.phonePeMerchantTransactionId);
+  if (status.success) await applySuccessfulPayment(order, status);
+  else if (['FAILED', 'CANCELLED', 'EXPIRED', 'DECLINED'].includes(status.state)) await applyFailedPayment(order, status);
+  return order.status;
+}
+
+async function reconcilePhonePeForUser(userId) {
+  const pendingOrder = await Order.findOne({ user: userId, gateway: 'phonepe', orderType: 'one_time_access', status: 'pending' }).sort({ createdAt: -1 });
+  if (await expireStaleOneTimeOrder(pendingOrder)) return Subscription.findOne({ user: userId, gateway: 'phonepe' });
+  if (pendingOrder && !isSimulatedPaymentEnabled()) await reconcileOneTimeOrder(pendingOrder);
+  return Subscription.findOne({ user: userId, gateway: 'phonepe' });
 }
 
 async function initiateTrial(req, res) {
   try {
     const activeProvider = await paymentModes.activeProvider();
     const ready = phonePeService.readiness();
-    if (!isSimulatedPaymentEnabled() && (activeProvider !== 'phonepe' || !ready.configured)) {
+    const requestProvider = req.onboardingProvider || activeProvider;
+    const phonePeEnabledForRequest = req.onboardingProvider === 'phonepe'
+      ? isPhonePeNewPaymentsSwitchEnabled(process.env)
+      : isPhonePeNewPaymentsEnabled(process.env);
+    if (!isSimulatedPaymentEnabled() && (requestProvider !== 'phonepe' || !phonePeEnabledForRequest || !ready.configured)) {
       return res.status(410).json({ error: 'PhonePe checkout is no longer available.' });
     }
-    const paymentType = req.body.paymentType === 'monthly' ? 'monthly' : 'trial';
     const existingSubscription = await Subscription.findOne({ user: req.user._id });
-    const trialUsed = await hasUsedIntroTrial(req.user._id, existingSubscription, req.user);
-    if (paymentType === 'trial' && trialUsed) {
-      return res.status(409).json({
-        error: 'The ₹1 trial can only be used once per account. Continue with the monthly plan.',
-        trialEligible: false,
-        nextPaymentType: 'monthly',
-      });
+    if (resolveSubscriptionAccess(existingSubscription, req.user).active) {
+      return res.status(409).json({ error: 'Premium access is already active.' });
     }
-    const allowedUpgradeStatuses = ['1rs trial', 'trial', 'cancelled', 'expired'];
-    const blockedStatuses = ['active', 'subscribed', 'paused'];
-    if (existingSubscription) {
-      if (paymentType === 'trial' && blockedStatuses.includes(existingSubscription.status)) {
-        return res.status(409).json({ error: 'You already have a subscription' });
+    if (existingSubscription?.phonePeMandateId && !existingSubscription.cancelledAt) {
+      return res.status(409).json({ error: 'An existing PhonePe mandate must be cancelled before a one-time payment.' });
+    }
+    const pendingOrder = await Order.findOne({ user: req.user._id, gateway: 'phonepe', orderType: 'one_time_access', status: 'pending' }).sort({ createdAt: -1 });
+    if (pendingOrder) {
+      if (await expireStaleOneTimeOrder(pendingOrder)) {
+        pendingOrder.status = 'failed';
       }
-      if (!allowedUpgradeStatuses.includes(existingSubscription.status)) {
-        return res.status(409).json({ error: 'You already have a subscription' });
-      }
+      const state = isSimulatedPaymentEnabled() && pendingOrder.status === 'pending' ? 'pending' : await reconcileOneTimeOrder(pendingOrder);
+      if (state === 'paid') return res.status(409).json({ error: 'Payment has already succeeded. Refresh your access status.' });
+      if (state === 'pending') return res.status(409).json({ error: 'An unfinished checkout exists. Check payment status before paying again.' });
     }
 
     const paymentRequest = isSimulatedPaymentEnabled()
@@ -329,18 +479,16 @@ async function initiateTrial(req, res) {
         merchantTransactionId: phonePeService.generateMerchantTransactionId(req.user._id),
         redirectUrl: null,
       }
-      : paymentType === 'monthly'
-        ? await phonePeService.createMonthlyPaymentRequest(req.user._id)
-        : await phonePeService.createTrialPaymentRequest(req.user._id);
+      : await phonePeService.createOneTimePaymentRequest(req.user._id);
 
     await Order.create({
       user: req.user._id,
-      totalAmount: paymentType === 'monthly' ? subscriptionAmountPaise : trialAmountPaise,
+      totalAmount: phonePeService.oneTimeChargeAmountPaise || phonePeService.oneTimeAmountPaise,
       gateway: isSimulatedPaymentEnabled() ? 'simulated' : 'phonepe',
       phonePeMerchantTransactionId: paymentRequest.merchantTransactionId,
       phonePeMerchantSubscriptionId: paymentRequest.merchantSubscriptionId || null,
-      orderType: paymentType === 'monthly' ? 'subscription_charge' : 'mandate_setup',
-      checkoutReturnUrl: safeCheckoutReturnUrl(req.body?.returnUrl),
+      orderType: 'one_time_access',
+      checkoutReturnUrl: canonicalMarketingReturnUrl(safeCheckoutReturnUrl(req.body?.returnUrl)),
       status: 'pending',
     });
 
@@ -370,7 +518,8 @@ async function renderPaymentSimulator(req, res) {
     }
 
     const rupees = (Number(order.totalAmount || 0) / 100).toFixed(2);
-    const plan = order.orderType === 'subscription_charge' ? 'Monthly Subscription' : '1-Day Trial';
+    const plan = order.orderType === 'one_time_access' ? '30-Day Premium Access'
+      : order.orderType === 'subscription_charge' ? 'Monthly Subscription' : '1-Day Trial';
     const disabled = order.status !== 'pending' ? 'disabled' : '';
 
     return res.type('html').send(`<!doctype html>
@@ -447,7 +596,7 @@ async function completeSimulatedPayment(req, res) {
         if (wantsJsonResponse(req)) {
           return res.json({ success: true, merchantTransactionId, simulated: true, alreadyCompleted: true });
         }
-        return res.redirect(withQueryParams(order.checkoutReturnUrl || frontendPaymentSuccessUrl, {
+        return res.redirect(withQueryParams(await paymentSuccessRedirectUrlForOrder(order), {
           merchantTransactionId,
           simulated: 'true',
         }));
@@ -455,7 +604,7 @@ async function completeSimulatedPayment(req, res) {
       if (wantsJsonResponse(req)) {
         return res.status(409).json({ success: false, error: `Payment order is already ${order.status}` });
       }
-      return res.redirect(withQueryParams(order.checkoutReturnUrl || frontendPaymentFailedUrl, {
+      return res.redirect(withQueryParams(paymentFailedUrlForOrder(order), {
         merchantTransactionId,
         simulated: 'true',
         reason: 'already_completed',
@@ -466,6 +615,7 @@ async function completeSimulatedPayment(req, res) {
       const simulatedMandateId = order.orderType === 'trial_charge' ? `SIM_MANDATE_${merchantTransactionId}` : null;
       await applySuccessfulPayment(order, {
         success: true,
+        amount: order.totalAmount,
         transactionId: `SIM_${merchantTransactionId}`,
         paymentInstrument: 'UPI',
         mandateId: simulatedMandateId,
@@ -487,7 +637,7 @@ async function completeSimulatedPayment(req, res) {
         });
       }
 
-      return res.redirect(withQueryParams(order.checkoutReturnUrl || frontendPaymentSuccessUrl, {
+      return res.redirect(withQueryParams(await paymentSuccessRedirectUrlForOrder(order), {
         merchantTransactionId,
         simulated: 'true',
       }));
@@ -506,7 +656,7 @@ async function completeSimulatedPayment(req, res) {
       });
     }
 
-    return res.redirect(withQueryParams(order.checkoutReturnUrl || frontendPaymentFailedUrl, {
+    return res.redirect(withQueryParams(paymentFailedUrlForOrder(order), {
       merchantTransactionId,
       simulated: 'true',
       reason: result === 'cancelled' ? 'cancelled' : 'failed',
@@ -526,13 +676,15 @@ async function paymentCallback(req, res) {
     return res.status(410).json({ error: 'PhonePe payment confirmation is disabled.' });
   }
   let claim = null;
+  let merchantTransactionId = null;
+  let order = null;
   try {
-    const merchantTransactionId = req.query.merchantTransactionId || req.query.transactionId;
+    merchantTransactionId = req.query.merchantTransactionId || req.query.transactionId;
     if (!merchantTransactionId) {
       return res.redirect(frontendDashboardUrl);
     }
 
-    const order = await Order.findOne({ phonePeMerchantTransactionId: merchantTransactionId });
+    order = await Order.findOne({ phonePeMerchantTransactionId: merchantTransactionId });
     if (!order) {
       return res.redirect(frontendDashboardUrl);
     }
@@ -543,28 +695,41 @@ async function paymentCallback(req, res) {
       eventType: 'PAYMENT_RESULT',
     });
     if (!claim.acquired) {
-      return res.status(200).json({ success: true, duplicate: true });
+      return res.redirect(withQueryParams(await paymentSuccessRedirectUrlForOrder(order), { merchantTransactionId }));
     }
 
-    const status = order.orderType === 'mandate_setup'
-      ? await phonePeService.verifySubscriptionOrderStatus(merchantTransactionId)
-      : await phonePeService.verifyPaymentStatus(merchantTransactionId);
-    if (status.success) {
-      await applySuccessfulPayment(order, status);
-    } else if (['FAILED', 'CANCELLED', 'EXPIRED', 'DECLINED'].includes(status.state)) {
-      await applyFailedPayment(order, status);
+    const status = order.orderType === 'one_time_access'
+      ? { state: await reconcileOneTimeOrder(order) }
+      : order.orderType === 'mandate_setup'
+        ? await phonePeService.verifySubscriptionOrderStatus(merchantTransactionId)
+        : await phonePeService.verifyPaymentStatus(merchantTransactionId);
+    if (status.state === 'paid' || status.success) {
+      if (order.orderType !== 'one_time_access') await applySuccessfulPayment(order, status);
+    } else if (status.state === 'failed' || ['FAILED', 'CANCELLED', 'EXPIRED', 'DECLINED'].includes(status.state)) {
+      if (order.orderType !== 'one_time_access') await applyFailedPayment(order, status);
       await phonePeEventClaims.markPhonePeEventProcessed(claim);
-      return res.redirect(withQueryParams(order.checkoutReturnUrl || frontendPaymentFailedUrl, { merchantTransactionId }));
+      return res.redirect(withQueryParams(paymentFailedUrlForOrder(order), { merchantTransactionId }));
     } else {
       throw new Error('PhonePe payment is not in a terminal state.');
     }
 
     await phonePeEventClaims.markPhonePeEventProcessed(claim);
-    return res.redirect(withQueryParams(order.checkoutReturnUrl || frontendPaymentSuccessUrl, { merchantTransactionId, payment: 'success' }));
+    return res.redirect(withQueryParams(await paymentSuccessRedirectUrlForOrder(order), { merchantTransactionId, payment: 'success' }));
   } catch (error) {
     await phonePeEventClaims.markPhonePeEventFailed(claim, 'callback_processing_error').catch(() => {});
     console.error('PhonePe callback processing failed; the event remains retryable.');
-    return res.status(503).json({ error: 'Payment confirmation is temporarily unavailable.' });
+    if (order) {
+      return res.redirect(withQueryParams(paymentSuccessUrlForOrder(order), {
+        merchantTransactionId,
+        payment: 'return',
+        confirmation: 'pending',
+      }));
+    }
+    return res.redirect(withQueryParams(marketingPaymentReturnUrl, {
+      merchantTransactionId,
+      payment: 'return',
+      confirmation: 'pending',
+    }));
   }
 }
 
@@ -740,6 +905,18 @@ async function handleWebhook(req, res) {
     claim = await phonePeEventClaims.claimPhonePeEvent({ eventKey, source: 'webhook', eventType: event });
     if (!claim.acquired) return res.sendStatus(200);
 
+    const oneTimeOrder = merchantTransactionId
+      ? await Order.findOne({ phonePeMerchantTransactionId: merchantTransactionId, gateway: 'phonepe', orderType: 'one_time_access' })
+      : null;
+    if (oneTimeOrder) {
+      if (['CHECKOUT.ORDER.COMPLETED', 'CHECKOUT.ORDER.FAILED', 'PAYMENT_SUCCESS', 'PAYMENT_FAILED'].includes(event)) {
+        const state = await reconcileOneTimeOrder(oneTimeOrder);
+        if (state === 'pending') throw new Error('PhonePe order status is still pending.');
+      }
+      await phonePeEventClaims.markPhonePeEventProcessed(claim);
+      return res.sendStatus(200);
+    }
+
     await processPhonePeWebhook({ payload, data, event, merchantTransactionId, phonePeTransactionId });
     await phonePeEventClaims.markPhonePeEventProcessed(claim);
     return res.sendStatus(200);
@@ -792,54 +969,70 @@ async function cancelSubscription(req, res) {
 
 async function subscriptionStatus(req, res) {
   try {
+    const pendingOrder = await Order.findOne({ user: req.user._id, gateway: 'phonepe', orderType: 'one_time_access', status: 'pending' }).sort({ createdAt: -1 });
+    if (await expireStaleOneTimeOrder(pendingOrder)) {
+      pendingOrder.status = 'failed';
+    }
+    if (pendingOrder && !isSimulatedPaymentEnabled()) {
+      try { await reconcileOneTimeOrder(pendingOrder); }
+      catch (error) { console.warn('PhonePe payment status check is temporarily unavailable.'); }
+    }
+    const pendingCheckout = pendingOrder?.status === 'pending';
     const courseEntitlements = activeCourseEntitlements(req.user);
     const courseIds = courseEntitlements.map((item) => item.courseId);
-    const userSubscriptionStatus = req.user.subscriptionStatus || 'none';
-    const userHasAccess = hasValidAccess(
-      userSubscriptionStatus,
-      req.user.subscriptionExpiry,
-      req.user.subscriptionExpiry,
-    );
     const subscription = await Subscription.findOne({ user: req.user._id });
     const trialUsed = await hasUsedIntroTrial(req.user._id, subscription, req.user);
     if (!subscription) {
+      const { access } = await loadAccountEntitlement(req.user);
       return res.json({
-        status: userHasAccess ? userSubscriptionStatus : 'none',
-        subscriptionStatus: userHasAccess ? userSubscriptionStatus : userSubscriptionStatus,
-        source: 'user',
-        accessGranted: userHasAccess,
-        hasActiveAccess: userHasAccess,
+        status: access.status,
+        subscriptionStatus: access.status,
+        subscriptionExpiry: access.expiresAt || null,
+        entitlementState: access.entitlementState || (access.active ? 'ACTIVE' : 'NONE'),
+        entitlementSource: access.source || 'none',
+        source: access.source || 'none',
+        accessGranted: access.active,
+        hasActiveAccess: access.active,
         hasCourseAccess: courseIds.length > 0,
         courseIds,
         courseEntitlements,
         trialUsed,
         trialEligible: !trialUsed,
         subscriptionType: null,
+        billingType: null,
         autoRenewEnabled: false,
+        pendingCheckout,
       });
     }
 
     await promoteTrialToSubscribedIfEligible(subscription, req.user._id);
     const latest = await Subscription.findById(subscription._id);
-    const access = resolveSubscriptionAccess(latest, req.user);
+    const { access } = await loadAccountEntitlement(req.user);
 
     res.json({
       status: access.status,
       subscriptionStatus: access.status,
       subscriptionDocStatus: latest.status,
       hasActiveAccess: access.active,
+      entitlementState: access.entitlementState || (access.active ? 'ACTIVE' : 'NONE'),
+      entitlementSource: access.source || 'none',
+      subscriptionExpiry: access.expiresAt || null,
+      grace: Boolean(access.grace),
+      graceExpiresAt: access.graceExpiresAt || null,
       hasCourseAccess: courseIds.length > 0,
       courseIds,
       courseEntitlements,
       accessGranted: access.active,
-      source: 'subscription',
+      source: access.source || 'none',
       trialExpiresAt: latest.trialExpiresAt || null,
       currentPeriodEnd: latest.currentPeriodEnd || null,
       nextBillingAt: latest.nextBillingAt,
       trialUsed,
       trialEligible: !trialUsed,
       subscriptionType: latest.subscriptionType || null,
+      billingType: latest.frequency === 'once' ? 'one_time' : 'recurring',
       autoRenewEnabled: Boolean(latest.phonePeMandateId && !latest.cancelledAt),
+      pendingCheckout,
     });
   } catch (error) {
     res.status(500).json({ error: error.message });
@@ -866,10 +1059,10 @@ async function verifyAppAccess(req, res) {
       });
     }
 
+    if (order.orderType === 'one_time_access' && order.status === 'pending') await reconcileOneTimeOrder(order);
     const paid = order.status === 'paid';
     const subscription = await Subscription.findOne({ user: req.user._id });
-    const activeStatuses = ['active', 'subscribed', '1rs trial', 'trial'];
-    const hasAccess = paid && subscription && activeStatuses.includes(subscription.status);
+    const hasAccess = Boolean(paid && resolveSubscriptionAccess(subscription, req.user).active);
 
     return res.json({
       verified: hasAccess,
@@ -884,8 +1077,20 @@ async function verifyAppAccess(req, res) {
   }
 }
 
+function phonePePricing(_req, res) {
+  res.json({
+    gateway: isSimulatedPaymentEnabled() ? 'simulated' : 'phonepe',
+    currency: 'INR',
+    oneTimeAmountPaise: phonePeService.oneTimeAmountPaise,
+    accessDays: phonePeService.oneTimeAccessDays,
+    autoRenewEnabled: false,
+  });
+}
+
 module.exports = {
   initiateTrial,
+  phonePePricing,
+  reconcilePhonePeForUser,
   renderPaymentSimulator,
   completeSimulatedPayment,
   paymentCallback,

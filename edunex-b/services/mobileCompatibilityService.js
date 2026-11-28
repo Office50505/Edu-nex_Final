@@ -8,8 +8,7 @@ const AppleSubscription = require('../models/AppleSubscription');
 const GooglePlaySubscription = require('../models/GooglePlaySubscription');
 const User = require('../models/User');
 
-const LIGHT_COURSE_FIELDS = 'title slug description category status publishedAt createdAt thumbnail.mimeType thumbnailHorizontal.mimeType thumbnailVertical.mimeType thumbnailUrl thumbnailVerticalUrl notesUrl completionOrder videos._id videos.title videos.topic videos.description videos.provider videos.sourceType videos.videoUrl videos.embedUrl videos.bunnyVideoId videos.bunnyLibraryId videos.youtubeId videos.thumbnailUrl videos.thumbnailVerticalUrl videos.transcriptUrl videos.notesUrl videos.examplePrompt videos.duration videos.order';
-const TOP_COURSE_FIELDS = 'title slug description category status publishedAt createdAt thumbnail.mimeType thumbnailHorizontal.mimeType thumbnailVertical.mimeType thumbnailUrl thumbnailVerticalUrl videos._id videos.title videos.topic videos.duration videos.order';
+const LIGHT_COURSE_FIELDS = 'title slug description category status publishedAt createdAt thumbnail.mimeType thumbnailHorizontal.mimeType thumbnailVertical.mimeType thumbnailUrl thumbnailVerticalUrl notesUrl completionOrder videos._id videos.title videos.topic videos.description videos.notes videos.provider videos.sourceType videos.videoUrl videos.embedUrl videos.bunnyVideoId videos.bunnyLibraryId videos.youtubeId videos.thumbnailUrl videos.thumbnailVerticalUrl videos.transcriptUrl videos.notesUrl videos.examplePrompt videos.duration videos.order';
 const API_BASE_URL = String(process.env.API_BASE_URL || '').replace(/\/+$/, '');
 const BUNNY_LIBRARY_ID = process.env.BUNNY_LIBRARY_ID || process.env.BUNNY_STREAM_LIBRARY_ID || '675520';
 const BUNNY_API_KEY = process.env.BUNNY_API_KEY || process.env.BUNNY_STREAM_API_KEY || '';
@@ -222,6 +221,19 @@ function progressMap(rows) {
   }, {});
 }
 
+async function learningStatsForUser(userId) {
+  const [dates, rows] = await Promise.all([
+    AnalyticsEvent.distinct('date', { userId: String(userId), event: { $in: ['learning_day', 'video_start', 'video_complete', 'course_complete'] } }),
+    CourseProgress.find({ userId: String(userId) }).select('courseId completedCount totalVideos').lean(),
+  ]);
+  const days = new Set(dates.filter(value => typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value)
+    && Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value));
+  const completed = new Set(rows.filter(row => Number.isInteger(row.totalVideos) && row.totalVideos > 0
+    && Number.isInteger(row.completedCount) && row.completedCount >= row.totalVideos && row.courseId)
+    .map(row => String(row.courseId)));
+  return { daysLearning: days.size, coursesDone: completed.size, timezone: 'UTC', source: 'recorded_activity' };
+}
+
 async function progressForUser(userId) {
   const rows = await CourseProgress.find({ userId: String(userId) }).lean();
   return progressMap(rows);
@@ -275,7 +287,7 @@ async function topCourses(limit = 6) {
   }, {});
 
   let courses = courseIds.length
-    ? await Course.find({ _id: { $in: courseIds }, status: 'published' }).select(TOP_COURSE_FIELDS).lean()
+    ? await Course.find({ _id: { $in: courseIds }, status: 'published' }).select(LIGHT_COURSE_FIELDS).lean()
     : [];
 
   courses = courses
@@ -284,7 +296,7 @@ async function topCourses(limit = 6) {
 
   if (courses.length < limit) {
     const existingIds = new Set(courses.map((course) => String(course._id)));
-    const extra = await Course.find({ status: 'published' }).select(TOP_COURSE_FIELDS)
+    const extra = await Course.find({ status: 'published' }).select(LIGHT_COURSE_FIELDS)
       .sort({ publishedAt: -1, createdAt: -1 })
       .limit(limit * 2)
       .lean();
@@ -421,10 +433,17 @@ async function getBunnyPullZone(guid, libraryId = BUNNY_LIBRARY_ID) {
     }
   }
 
+  const defaultHost = hostFromUrl(BUNNY_DEFAULT_PULL_ZONE_URL);
+  if (defaultHost) {
+    bunnyPullZoneCache.set(cacheKey, defaultHost);
+    return defaultHost;
+  }
+
   return '';
 }
 
 module.exports = {
+  learningStatsForUser,
   completeVideo,
   findBunnyLibraryIdForGuid,
   getBunnyPullZone,

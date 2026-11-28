@@ -1,0 +1,30 @@
+DRAFT: Build 34 is selected. Production deployment confirmation, final-device QA and the updated recording are pending. This version has not been resubmitted. Finalize the evidence before review.
+
+PURPOSE / AUDIENCE
+Skillomate is an education service for learners aged 13+ in India, with practical AI video courses, lesson materials, learning progress and optional Nex AI tutoring. It does not promise employment or income.
+
+DEMONSTRATION
+The earlier attached recording covers build 29. DevOps will provide a physical-device recording of the corrected candidate on the latest supported OS, starting with app launch and showing registration, login, paid access/subscription terms, AI/reporting controls and account deletion. Replace this draft reminder with the verified recording attachment or accessible link before resubmission.
+
+GUEST FLOW
+Launch without signing in; if the login screen appears, choose Continue as Guest. Browse Home/Courses, course descriptions and lesson lists without personal information. Paid lessons stay locked. Signing in alone does not grant membership.
+
+REVIEW ACCOUNT / SETUP
+Use the credentials in the separate Sign-In Information fields to test account features. DevOps must verify the review account and active entitlement without OTP obstruction before resubmission. With verified membership, open a course and play a lesson; review materials, progress, downloads, wishlist and certificates.
+
+IAP / PAID ACCESS
+Skillomate Premium Monthly uses Apple In-App Purchase (com.skillomate.premium.monthly). Open membership from a locked lesson or profile membership controls. The offer shows its title, duration, localized price, applicable introductory/renewal terms, Terms of Use and privacy links. Restore Purchases and Refresh Access are available. Apple subscriptions are managed through the App Store management link. Test purchase/restore using the sandbox and verified server entitlements.
+
+OPTIONAL AI
+The first send checks permission before external processing. The notice identifies providers/data and offers Allow AI, Not now and Privacy policy. Declining preserves course access. Manage or withdraw permission at Nex AI > Chat history > AI Data Controls > AI data sharing permission; delete saved history separately there. Responses can be reported from their report controls. No public user feed or user-to-user chat is provided. Automatic profile/contact/demographic/billing context is excluded from model requests; information typed in messages may still be shared.
+
+ACCOUNT DELETION
+Profile > Delete Account requires password verification and typed DELETE confirmation. Use a disposable account for testing. Apple subscription cancellation is separate; the app provides its warning and management link.
+
+SERVICES / REGIONS
+AWS hosting/S3/CloudFront, MongoDB, MSG91 phone verification, Apple IAP/status verification, and fal.ai/OpenRouter plus the disclosed model provider (Google Gemini by default) support the service. India phone numbers are used for registration; Apple prices, currency and offer eligibility depend on the storefront. Separate web/Android billing does not replace iOS StoreKit.
+
+CONTENT / METADATA
+This is an education service, not regulated medical, financial-trading or gambling functionality. App Information contains the developer's content-rights declaration; supply applicable licence/authorization evidence where required. The 13+ override and corrected privacy label are saved. Verify final screenshots, archive privacy/SDK details, regional availability and all recording/access evidence before resubmitting.
+
+For assistance use the App Review contact information above.

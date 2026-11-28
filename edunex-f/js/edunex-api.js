@@ -38,14 +38,10 @@
   };
 
   function themeName() {
-    return localStorage.getItem("enx-theme") || "noir";
+    return "noir";
   }
 
   function resolvedTheme(name = themeName()) {
-    if (name === "light") return "light";
-    if (name === "system") {
-      return window.matchMedia?.("(prefers-color-scheme: dark)")?.matches ? "noir" : "light";
-    }
     return "noir";
   }
 
@@ -53,6 +49,9 @@
     const resolved = resolvedTheme(name);
     const vars = THEME_VARS[resolved];
     const root = document.documentElement;
+    try {
+      localStorage.setItem("enx-theme", "noir");
+    } catch (_) {}
     Object.keys(vars).forEach((key) => root.style.setProperty(key, vars[key]));
     root.dataset.theme = resolved;
     root.classList.toggle("dark", resolved !== "light");
@@ -1171,6 +1170,15 @@
   function normalizeImageSrc(value, options = {}) {
     const raw = String(value || "").trim();
     if (!raw) return "";
+
+    const appAvatarAliases = {
+      f1: "a1", f2: "a4", f3: "a5", f4: "a6", f5: "a7", f6: "a13",
+      m1: "a2", m2: "a3", m3: "a8", m4: "a9", m5: "a10", m6: "a11",
+    };
+    const appAvatarToken = appAvatarAliases[raw.toLowerCase()] || raw.toLowerCase();
+    if (/^a(?:1[0-5]|[1-9])$/.test(appAvatarToken)) {
+      return `/assets/avatars/${appAvatarToken}.jpeg`;
+    }
 
     try {
       const imageOptions = normalizedImageOptions(options);

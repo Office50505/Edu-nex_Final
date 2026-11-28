@@ -24,7 +24,12 @@ const helmet = require('helmet');
 const { getMongoConnectionOptions } = require('./config/mongodb');
 const { ALLOWED_ORIGINS, skillomateCors } = require('./middleware/cors');
 const { createReadinessHandler } = require('./services/readinessService');
-const { frontendCacheControl, inlineScriptCspHash } = require('./services/frontendAssets');
+const {
+  frontendCacheControl,
+  inlineScriptCspHash,
+  isMarketingCourseWebHtml,
+  marketingCourseWebCspHeader,
+} = require('./services/frontendAssets');
 const {
   assertSourceSize,
   imageVariantFromQuery,
@@ -84,6 +89,9 @@ const BUNNY_PULL_ZONE_URL = process.env.BUNNY_PULL_ZONE_URL
   || 'https://edunex.b-cdn.net/';
 const BUNNY_STREAM_LIBRARY_ID = process.env.BUNNY_STREAM_LIBRARY_ID || '';
 const BUNNY_STREAM_API_KEY = process.env.BUNNY_STREAM_API_KEY || '';
+const LESSON_AI_API_KEY = process.env.FAL_API_KEY || process.env.FAL_KEY || '';
+const LESSON_AI_MODEL = process.env.FAL_OPENROUTER_MODEL || process.env.FAL_GEMINI_MODEL || 'google/gemini-2.5-flash';
+const LESSON_AI_URL = process.env.FAL_OPENROUTER_URL || 'https://fal.run/openrouter/router/openai/v1/chat/completions';
 const OTP_PROVIDER = String(process.env.OTP_PROVIDER || process.env.OTP_DELIVERY_PROVIDER || '').trim().toLowerCase();
 const PAYMENT_GATEWAY_MODE = String(process.env.PAYMENT_GATEWAY_MODE || '').trim().toLowerCase();
 const AD_PAYMENT_MODE = String(process.env.AD_PAYMENT_MODE || '').trim().toLowerCase();
@@ -122,11 +130,6 @@ requireProductionEnv([
   'APPLE_IAP_PRIVATE_KEY',
 ]);
 
-if (process.env.APPLE_SUBSCRIPTION_PRODUCT_ID && process.env.APPLE_SUBSCRIPTION_PRODUCT_ID !== 'com.skillomate.premium.monthly') {
-  console.error('APPLE_SUBSCRIPTION_PRODUCT_ID must be com.skillomate.premium.monthly.');
-  process.exit(1);
-}
-
 if (isProduction && process.env.AUTO_VERIFY_OTP === 'true') {
   console.error('AUTO_VERIFY_OTP must not be true in production.');
   process.exit(1);
@@ -158,6 +161,8 @@ const Category = require('./models/Category');
 const Course = require('./models/Course');
 const Subscription = require('./models/Subscription');
 const RazorpayBilling = require('./models/RazorpayBilling');
+const GooglePlaySubscription = require('./models/GooglePlaySubscription');
+const AppleSubscription = require('./models/AppleSubscription');
 const Order = require('./models/Order');
 const Progress = require('./models/Progress');
 const CourseProgress = require('./models/CourseProgress');
@@ -173,10 +178,11 @@ const LessonNote = require('./models/LessonNote');
 const Notification = require('./models/Notification');
 const Certificate = require('./models/Certificate');
 const AdminUserAction = require('./models/AdminUserAction');
+const { hasStoreBillingEvidence } = require('./services/adminBilling');
 const Session = require('./models/Session');
+const { broadcastNotification } = require('./services/notificationService');
 const { presenceFromPing } = require('./services/userPresence');
 const { saveThumbnailUpload } = require('./services/thumbnailStorage');
-const { getClarityDashboardInsights } = require('./services/clarityInsights');
 
 // Import routes
 const authRoutes = require('./routes/auth');
@@ -205,33 +211,39 @@ const RECOMMENDATION_LIMIT_DEFAULT = 4;
 const RECOMMENDATION_LIMIT_MAX = 12;
 
 const cspConnectSources = [...new Set(["'self'", 'https:', 'wss:', ...FRONTEND_ORIGINS])];
+const baseScriptSources = ["'self'", ...(THEME_PRELOAD_CSP_HASH ? [THEME_PRELOAD_CSP_HASH] : []), 'https://checkout.razorpay.com'];
 
-app.use(helmet({
+function contentSecurityPolicyDirectives(req) {
+  const servesLegacyStaticPage = req.path.startsWith('/static-pages/');
+  return {
+    defaultSrc: ["'self'"],
+    baseUri: ["'self'"],
+    objectSrc: ["'none'"],
+    scriptSrc: servesLegacyStaticPage ? [...baseScriptSources, "'unsafe-inline'"] : baseScriptSources,
+    frameSrc: ["'self'", 'https://api.razorpay.com', 'https://checkout.razorpay.com'],
+    styleSrc: ["'self'", "'unsafe-inline'", 'https:'],
+    imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
+    workerSrc: ["'self'", 'blob:'],
+    mediaSrc: ["'self'", 'blob:', 'https:'],
+    fontSrc: ["'self'", 'data:', 'https:'],
+    connectSrc: cspConnectSources,
+    frameAncestors: ["'none'"],
+    upgradeInsecureRequests: isProduction ? [] : null,
+  };
+}
+
+app.use((req, res, next) => helmet({
   contentSecurityPolicy: {
     useDefaults: true,
-    directives: {
-      defaultSrc: ["'self'"],
-      baseUri: ["'self'"],
-      objectSrc: ["'none'"],
-      scriptSrc: ["'self'", ...(THEME_PRELOAD_CSP_HASH ? [THEME_PRELOAD_CSP_HASH] : []), 'https://checkout.razorpay.com'],
-      frameSrc: ["'self'", 'https://api.razorpay.com', 'https://checkout.razorpay.com'],
-      styleSrc: ["'self'", "'unsafe-inline'", 'https:'],
-      imgSrc: ["'self'", 'data:', 'blob:', 'https:'],
-      workerSrc: ["'self'", 'blob:'],
-      mediaSrc: ["'self'", 'blob:', 'https:'],
-      fontSrc: ["'self'", 'data:', 'https:'],
-      connectSrc: cspConnectSources,
-      frameAncestors: ["'none'"],
-      upgradeInsecureRequests: isProduction ? [] : null,
-    },
+    directives: contentSecurityPolicyDirectives(req),
   },
   crossOriginResourcePolicy: { policy: 'cross-origin' },
   hsts: isProduction
     ? { maxAge: 15552000, includeSubDomains: true }
     : false,
-  referrerPolicy: { policy: 'no-referrer' },
+  referrerPolicy: { policy: 'strict-origin-when-cross-origin' },
   xFrameOptions: { action: 'deny' },
-}));
+})(req, res, next));
 
 async function getCachedPublicRead(key) {
   return getJsonCache(PUBLIC_READ_CACHE_NAMESPACE, key);
@@ -274,6 +286,28 @@ async function clearPublicCourseCaches() {
     clearCheckoutSummaryCache(),
     clearPublicReadCache(),
   ]);
+}
+
+async function broadcastCourseChange(course, change, adminSubject) {
+  if (!course || course.status !== 'published') return null;
+  const isNew = change === 'new';
+  try {
+    const result = await broadcastNotification({
+      title: isNew ? `New course: ${course.title}` : `Course updated: ${course.title}`,
+      body: isNew
+        ? `A new course, "${course.title}", is now available. Open Courses to start learning.`
+        : `"${course.title}" has new or updated learning content. Open Courses to see what changed.`,
+      type: isNew ? 'course_new' : 'course_update',
+      audience: 'all',
+      source: 'course',
+      courseId: course._id,
+      createdBy: adminSubject || 'system:course',
+    });
+    return { sent: true, recipientCount: result.recipientCount, broadcastId: result.broadcast.id };
+  } catch (error) {
+    console.error(`Automatic course notification failed for ${course._id}: ${error.message}`);
+    return { sent: false, recipientCount: 0 };
+  }
 }
 
 function clampRecommendationLimit(value) {
@@ -611,13 +645,70 @@ app.post('/api/admin/extract-pdf-notes', protectAdmin, express.raw({ type: 'appl
   }
 });
 app.use((req, res, next) => {
-  if (['/api/webhooks/phonepe', '/api/webhooks/razorpay'].includes(req.path)) {
+  if (req.path.startsWith('/api/webhooks/phonepe') || req.path === '/api/webhooks/razorpay') {
     return next();
   }
 
   return jsonParser(req, res, next);
 });
 app.use(urlencodedParser);
+
+app.post('/api/admin/lesson-ai/generate', protectAdmin, async (req, res) => {
+  try {
+    const prompt = compactAdminText(req.body?.prompt, 3000);
+    if (prompt.length < 10) {
+      return res.status(400).json({ error: 'Enter a clear lesson prompt with at least 10 characters.' });
+    }
+
+    const courseId = compactAdminText(req.body?.courseId, 80);
+    const videoId = compactAdminText(req.body?.videoId, 80);
+    const lessonIndex = Math.max(1, Number(req.body?.lessonIndex || 1));
+    let course = null;
+    let existingLesson = req.body?.existingLesson && typeof req.body.existingLesson === 'object'
+      ? req.body.existingLesson
+      : null;
+
+    if (courseId && mongoose.Types.ObjectId.isValid(courseId)) {
+      course = await Course.findById(courseId).select('title description videos');
+      if (!course) return res.status(404).json({ error: 'Course not found for Lesson AI.' });
+      const match = Array.isArray(course.videos)
+        ? course.videos.find((video) => String(video._id) === String(videoId))
+        : null;
+      if (videoId && !match) return res.status(404).json({ error: 'Lesson not found for this course.' });
+      existingLesson = match || existingLesson;
+    }
+
+    const lesson = await generateLessonWithAi({
+      prompt,
+      courseTitle: req.body?.courseTitle || course?.title,
+      courseDescription: req.body?.courseDescription || course?.description,
+      lessonIndex,
+      existingLesson,
+    });
+
+    let saved = false;
+    if (course && videoId) {
+      const video = course.videos.id(videoId);
+      if (!video) return res.status(404).json({ error: 'Lesson not found for this course.' });
+      video.title = lesson.title;
+      video.topic = lesson.topic;
+      video.description = lesson.description;
+      video.notes = lesson.notes;
+      video.examplePrompt = lesson.examplePrompt;
+      await course.save();
+      await clearPublicCourseCaches();
+      saved = true;
+    }
+
+    res.json({ lesson, saved });
+  } catch (error) {
+    const status = error.statusCode || (error.name === 'TimeoutError' ? 504 : 500);
+    res.status(status).json({
+      error: error.message || 'Lesson AI failed. Check the prompt and try again.',
+      recoverable: true,
+    });
+  }
+});
 app.use((error, req, res, next) => {
   if (error?.type === 'entity.too.large') {
     return res.status(413).json({
@@ -637,6 +728,9 @@ if (SERVE_FRONTEND) {
     setHeaders(res, filePath) {
       const cacheControl = frontendCacheControl(filePath, FRONTEND_DIR);
       if (cacheControl) res.setHeader('Cache-Control', cacheControl);
+      if (isMarketingCourseWebHtml(filePath, FRONTEND_DIR)) {
+        res.setHeader('Content-Security-Policy', marketingCourseWebCspHeader(cspConnectSources));
+      }
     },
   }));
 }
@@ -650,7 +744,9 @@ if (!/^mongodb(\+srv)?:\/\//.test(MONGODB_URI)) {
     if (process.env.DISABLE_BACKGROUND_JOBS !== 'true') {
       require('./jobs/courseStatsJob');
       require('./jobs/subscriptionTasks');
+      require('./jobs/googlePlayReconciliationTasks');
       require('./jobs/billingCancellationTasks');
+      require('./jobs/phonePeAutoPayTasks');
     }
   }).catch((err) => {
     const safeCode = typeof err?.code === 'string' && /^[A-Z0-9_]+$/.test(err.code)
@@ -952,6 +1048,7 @@ function sanitizeCourseVideos(rawVideos, existingVideos = []) {
     try {
       if (!video || typeof video !== 'object') throw new Error('Invalid lesson.');
       const source = validateSource(video);
+      if (video.isFree !== undefined && typeof video.isFree !== 'boolean') throw new Error('isFree must be a boolean.');
       const previous = video._id ? existingVideos.find(v => String(v._id) === String(video._id)) : existingVideos.find(v => v.videoUrl === video.videoUrl && v.title === video.title);
       if (video._id && !previous) throw new Error('Lesson ID does not belong to this course.');
       const id = previous?._id || new mongoose.Types.ObjectId();
@@ -959,11 +1056,21 @@ function sanitizeCourseVideos(rawVideos, existingVideos = []) {
       used.add(String(id));
       const duration = Number(video.duration || 0);
       if (!Number.isFinite(duration) || duration < 0) throw new Error('Duration must be a positive number of seconds.');
-      return { _id: id, ...source, title: String(video.title || '').trim(), topic: String(video.topic || '').trim(), description: String(video.description || '').trim(), notes: String(video.notes || '').trim(), duration, order: index + 1,
+      return { _id: id, ...source, isFree: video.isFree ?? previous?.isFree ?? false, title: String(video.title || '').trim(), topic: String(video.topic || '').trim(), description: String(video.description || '').trim(), notes: String(video.notes || '').trim(), duration, order: index + 1,
         transcriptUrl: video.transcriptUrl || previous?.transcriptUrl || null, thumbnail: previous?.thumbnail || {},
         notesUrl: sanitizeOptionalUrl(video.notesUrl), thumbnailUrl: sanitizeOptionalUrl(video.thumbnailUrl), thumbnailVerticalUrl: sanitizeOptionalUrl(video.thumbnailVerticalUrl), examplePrompt: String(video.examplePrompt || '').trim() };
     } catch (error) { throw new Error(`Lesson ${index + 1}: ${error.message}`); }
   });
+}
+
+function assertPublishedVideoDurations(status, videos) {
+  if (status !== 'published') return;
+  const missingIndex = (Array.isArray(videos) ? videos : []).findIndex((video) => (
+    !Number.isFinite(Number(video?.duration)) || Number(video.duration) <= 0
+  ));
+  if (missingIndex >= 0) {
+    throw new Error(`Lesson ${missingIndex + 1}: Duration must be detected or entered before publishing.`);
+  }
 }
 
 function applyCourseThumbnailToVideos(videos, courseThumbnail, courseThumbnailUrl, courseThumbnailVerticalUrl) {
@@ -976,6 +1083,110 @@ function applyCourseThumbnailToVideos(videos, courseThumbnail, courseThumbnailUr
     thumbnailUrl: sanitizeOptionalUrl(video.thumbnailUrl) || sharedThumbnailUrl,
     thumbnailVerticalUrl: sanitizeOptionalUrl(video.thumbnailVerticalUrl) || sharedThumbnailVerticalUrl,
   }));
+}
+
+function compactAdminText(value, max = 1200) {
+  return String(value || '').replace(/\s+/g, ' ').trim().slice(0, max);
+}
+
+function lessonAiTextFromProvider(data) {
+  if (!data) return '';
+  if (typeof data === 'string') return data;
+  if (typeof data.output === 'string') return data.output;
+  if (typeof data.text === 'string') return data.text;
+  if (typeof data.response === 'string') return data.response;
+  if (typeof data.answer === 'string') return data.answer;
+  if (typeof data.content === 'string') return data.content;
+  const choice = data.choices?.[0];
+  if (typeof choice?.message?.content === 'string') return choice.message.content;
+  if (Array.isArray(choice?.message?.content)) return choice.message.content.map((part) => part?.text || '').filter(Boolean).join('\n');
+  if (typeof choice?.text === 'string') return choice.text;
+  return '';
+}
+
+function parseLessonAiJson(text) {
+  const raw = String(text || '').trim();
+  const fenced = raw.match(/```(?:json)?\s*([\s\S]*?)```/i)?.[1]?.trim();
+  const candidate = fenced || raw.match(/\{[\s\S]*\}/)?.[0] || raw;
+  try {
+    return JSON.parse(candidate);
+  } catch {
+    const error = new Error('Lesson AI returned an unreadable result. Try a shorter, clearer prompt.');
+    error.statusCode = 502;
+    throw error;
+  }
+}
+
+function normalizeLessonAiResult(value) {
+  const source = value && typeof value === 'object' ? value : {};
+  const result = {
+    title: compactAdminText(source.title, 120),
+    topic: compactAdminText(source.topic, 80),
+    description: compactAdminText(source.description, 1200),
+    notes: String(source.notes || '').replace(/\r\n/g, '\n').trim().slice(0, 20000),
+    examplePrompt: String(source.examplePrompt || source.example_prompt || '').trim().slice(0, 3000),
+  };
+  if (!result.title || !result.description || !result.notes) {
+    const error = new Error('Lesson AI returned an incomplete lesson. Try adding the topic, audience, and desired outcome.');
+    error.statusCode = 502;
+    throw error;
+  }
+  return result;
+}
+
+async function generateLessonWithAi({ prompt, courseTitle, courseDescription, lessonIndex, existingLesson }) {
+  if (!LESSON_AI_API_KEY) {
+    const error = new Error('Lesson AI is not configured. Set FAL_API_KEY on the backend and try again.');
+    error.statusCode = 503;
+    throw error;
+  }
+
+  const response = await fetch(LESSON_AI_URL, {
+    method: 'POST',
+    signal: AbortSignal.timeout(30000),
+    headers: {
+      Authorization: `Key ${LESSON_AI_API_KEY}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify({
+      model: LESSON_AI_MODEL,
+      temperature: 0.35,
+      max_tokens: 1800,
+      messages: [
+        {
+          role: 'system',
+          content: [
+            'You create admin-ready Skillomate lesson drafts.',
+            'Return only valid JSON with these keys: title, topic, description, notes, examplePrompt.',
+            'The notes must be practical, structured, learner-facing, and safe for an online course.',
+            'Do not include markdown fences, comments, nulls, or extra keys.',
+          ].join('\n'),
+        },
+        {
+          role: 'user',
+          content: [
+            `Course title: ${compactAdminText(courseTitle, 160) || 'Untitled course'}`,
+            courseDescription ? `Course description: ${compactAdminText(courseDescription, 1000)}` : '',
+            `Lesson number: ${Number(lessonIndex) || 1}`,
+            existingLesson?.title ? `Existing lesson title: ${compactAdminText(existingLesson.title, 160)}` : '',
+            existingLesson?.description ? `Existing lesson description: ${compactAdminText(existingLesson.description, 800)}` : '',
+            '',
+            `Admin prompt: ${compactAdminText(prompt, 3000)}`,
+          ].filter(Boolean).join('\n'),
+        },
+      ],
+    }),
+  });
+
+  const contentType = response.headers.get('content-type') || '';
+  const body = contentType.includes('application/json') ? await response.json() : await response.text();
+  if (!response.ok) {
+    const detail = typeof body === 'string' ? body : body?.detail || body?.error || body?.message;
+    const error = new Error(`Lesson AI provider returned ${response.status}${detail ? `: ${detail}` : ''}`);
+    error.statusCode = 502;
+    throw error;
+  }
+  return normalizeLessonAiResult(parseLessonAiJson(lessonAiTextFromProvider(body)));
 }
 
 async function listBunnyStorageVideos(folderPath = '') {
@@ -1275,6 +1486,7 @@ app.use('/api', require('./routes/certification'));
 app.use('/api', problemReportRoutes);
 app.use('/api/admin', require('./routes/adminHealth'));
 app.use('/api/admin', require('./routes/paymentSettings'));
+app.use('/api/admin', require('./routes/adminNotifications'));
 app.use('/api', require('./routes/marketingSettings'));
 app.use('/api/auth', authRoutes);
 app.use('/api/onboarding', require('./routes/onboarding'));
@@ -1413,22 +1625,97 @@ app.get('/api/admin/payment-audit', protectAdmin, async (req, res) => {
   }
 });
 
+app.get('/api/admin/payments', protectAdmin, async (req, res) => {
+  try {
+    const limit = Math.min(1000, Math.max(25, Number.parseInt(req.query.limit, 10) || 500));
+    const status = String(req.query.status || 'paid').toLowerCase();
+    const match = status === 'all' ? {} : { status };
+    const paidMatch = { status: 'paid' };
+    const autoPayMatch = { ...paidMatch, orderType: 'subscription_charge' };
+    const directMatch = { ...paidMatch, orderType: { $ne: 'subscription_charge' } };
+    const [
+      payments,
+      lifetimeTotals,
+      lifetimeAutoPay,
+      lifetimeDirect,
+      lifetimeBreakdown,
+    ] = await Promise.all([
+      Order.find(match)
+        .sort({ paidAt: -1, createdAt: -1 })
+        .limit(limit)
+        .populate('user', 'fullName email mobileNumber subscriptionStatus avatar')
+        .populate('subscription', 'status subscriptionType currentPeriodEnd gateway razorpaySubscriptionId phonePeSubscriptionId phonePeMandateId')
+        .lean(),
+      Order.aggregate([
+        { $match: paidMatch },
+        { $group: { _id: null, count: { $sum: 1 }, total: { $sum: '$totalAmount' } } },
+      ]),
+      Order.aggregate([
+        { $match: autoPayMatch },
+        { $group: { _id: null, count: { $sum: 1 }, total: { $sum: '$totalAmount' } } },
+      ]),
+      Order.aggregate([
+        { $match: directMatch },
+        { $group: { _id: null, count: { $sum: 1 }, total: { $sum: '$totalAmount' } } },
+      ]),
+      Order.aggregate([
+        { $match: paidMatch },
+        { $group: { _id: '$orderType', count: { $sum: 1 }, amount: { $sum: '$totalAmount' } } },
+        { $sort: { amount: -1 } },
+      ]),
+    ]);
+    const total = lifetimeTotals[0] || {};
+    const autoPay = lifetimeAutoPay[0] || {};
+    const direct = lifetimeDirect[0] || {};
+    res.json({
+      generatedAt: new Date(),
+      limited: payments.length === limit,
+      payments: payments.map((order) => ({
+        _id: order._id,
+        user: order.user || null,
+        subscription: order.subscription || null,
+        totalAmount: order.totalAmount || 0,
+        status: order.status,
+        gateway: order.gateway || order.subscription?.gateway || 'phonepe',
+        orderType: order.orderType,
+        paidAt: order.paidAt,
+        createdAt: order.createdAt,
+        phonePePaymentInstrument: order.phonePePaymentInstrument || null,
+        phonePeMerchantTransactionId: order.phonePeMerchantTransactionId || null,
+        phonePeTransactionId: order.phonePeTransactionId || null,
+        phonePeMerchantSubscriptionId: order.phonePeMerchantSubscriptionId || null,
+        razorpayPaymentId: order.razorpayPaymentId || null,
+        razorpaySubscriptionId: order.razorpaySubscriptionId || order.subscription?.razorpaySubscriptionId || null,
+        providerReference: paymentReference(order),
+      })),
+      summary: {
+        lifetimePaidCount: total.count || 0,
+        lifetimeTotalAmount: total.total || 0,
+        lifetimeAutoPayCount: autoPay.count || 0,
+        lifetimeAutoPayAmount: autoPay.total || 0,
+        lifetimeDirectCount: direct.count || 0,
+        lifetimeDirectAmount: direct.total || 0,
+        lifetimeBreakdown: lifetimeBreakdown.map((row) => ({
+          orderType: row._id || 'unknown',
+          count: row.count || 0,
+          amount: row.amount || 0,
+        })),
+      },
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
 app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
   try {
+    const { getClarityDashboardInsights } = require('./services/clarityInsights');
     const { startDate, endDate } = getAnalyticsRange(req.query);
     const rangeFilter = { $gte: startDate, $lte: endDate };
     const rangeStartKey = formatDateKey(startDate);
     const rangeEndKey = formatDateKey(endDate);
-    const testerUsers = await User.find({ isTester: true }).select('_id').lean();
-    const testerObjectIds = testerUsers.map((user) => user._id);
-    const testerIds = testerObjectIds.map(String);
-    const learnerFilter = { isTester: { $ne: true } };
-    const learnerRangeFilter = { ...learnerFilter, createdAt: rangeFilter };
-    const testerUserExclusion = testerObjectIds.length ? { user: { $nin: testerObjectIds } } : {};
-    const testerUserIdExclusion = testerIds.length ? { userId: { $nin: testerIds } } : {};
     const analyticsEventFilter = {
       event: { $in: ['video_start', 'video_progress', 'video_complete', 'video_watch'] },
-      ...testerUserIdExclusion,
       $or: [
         { date: { $gte: rangeStartKey, $lte: rangeEndKey } },
         { createdAt: rangeFilter },
@@ -1436,7 +1723,6 @@ app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
     };
     const analyticsDownloadFilter = {
       event: 'video_download',
-      ...testerUserIdExclusion,
       $or: [
         { date: { $gte: rangeStartKey, $lte: rangeEndKey } },
         { createdAt: rangeFilter },
@@ -1469,9 +1755,6 @@ app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
       cancelledUsers,
       expiredUsers,
       pausedSubscriptions,
-      autoPayActiveSubscriptions,
-      cancelledMandates,
-      renewalPendingSubscriptions,
       usersWithoutSubscriptionDoc,
       newUsers,
       newSubscriptions,
@@ -1515,12 +1798,12 @@ app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
       courseStatusRows,
       categoryRows,
     ] = await Promise.all([
-      User.countDocuments(learnerFilter),
-      User.countDocuments({ ...learnerFilter, isActive: true }),
-      User.countDocuments({ ...learnerFilter, isActive: false }),
-      User.countDocuments({ ...learnerFilter, isMobileVerified: true }),
-      User.countDocuments({ ...learnerFilter, isEmailVerified: true }),
-      User.countDocuments({ ...learnerFilter, marketingOptIn: true }),
+      User.countDocuments(),
+      User.countDocuments({ isActive: true }),
+      User.countDocuments({ isActive: false }),
+      User.countDocuments({ isMobileVerified: true }),
+      User.countDocuments({ isEmailVerified: true }),
+      User.countDocuments({ marketingOptIn: true }),
       Course.countDocuments(),
       Course.countDocuments({ status: 'published' }),
       Course.countDocuments({ status: 'draft' }),
@@ -1528,77 +1811,49 @@ app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
       Lesson.countDocuments({ isPreview: true }),
       Review.countDocuments(),
       Wishlist.countDocuments(),
-      Subscription.countDocuments(testerUserExclusion),
-      Subscription.countDocuments({ ...testerUserExclusion, status: { $in: subscriberStatuses } }),
-      Subscription.countDocuments({ ...testerUserExclusion, status: { $in: trialStatuses } }),
-      User.countDocuments({ ...learnerFilter, subscriptionStatus: '1rs trial' }),
-      User.countDocuments({ ...learnerFilter, subscriptionStatus: 'trial' }),
-      User.countDocuments({ ...learnerFilter, subscriptionStatus: { $in: subscriberStatuses } }),
+      Subscription.countDocuments(),
+      Subscription.countDocuments({ status: { $in: subscriberStatuses } }),
+      Subscription.countDocuments({ status: { $in: trialStatuses } }),
+      User.countDocuments({ subscriptionStatus: '1rs trial' }),
+      User.countDocuments({ subscriptionStatus: 'trial' }),
+      User.countDocuments({ subscriptionStatus: { $in: subscriberStatuses } }),
       User.countDocuments({
-        ...learnerFilter,
         $or: [
           { subscriptionStatus: 'none' },
           { subscriptionStatus: null },
           { subscriptionStatus: { $exists: false } },
         ],
       }),
-      User.countDocuments({ ...learnerFilter, subscriptionStatus: 'cancelled' }),
-      User.countDocuments({ ...learnerFilter, subscriptionStatus: 'expired' }),
-      Subscription.countDocuments({ ...testerUserExclusion, status: 'paused' }),
-      Subscription.countDocuments({
-        ...testerUserExclusion,
-        cancelledAt: null,
-        $or: [
-          { phonePeMandateId: { $nin: [null, ''] } },
-          { razorpaySubscriptionId: { $nin: [null, ''] }, razorpayStatus: { $nin: ['cancelled', 'expired', 'halted', 'paused'] } },
-        ],
-      }),
-      Subscription.countDocuments({
-        ...testerUserExclusion,
-        $or: [
-          { cancelledAt: { $ne: null } },
-          { status: 'cancelled' },
-          { razorpayStatus: 'cancelled' },
-        ],
-      }),
-      Subscription.countDocuments({
-        ...testerUserExclusion,
-        status: { $in: trialStatuses },
-        trialExpiresAt: { $lte: new Date() },
-        $or: [
-          { currentPeriodEnd: null },
-          { currentPeriodEnd: { $exists: false } },
-        ],
-      }),
+      User.countDocuments({ subscriptionStatus: 'cancelled' }),
+      User.countDocuments({ subscriptionStatus: 'expired' }),
+      Subscription.countDocuments({ status: 'paused' }),
       User.countDocuments({
-        ...learnerFilter,
         $or: [
           { subscriptionId: null },
           { subscriptionId: { $exists: false } },
         ],
       }),
-      User.countDocuments(learnerRangeFilter),
-      Subscription.countDocuments({ ...testerUserExclusion, createdAt: rangeFilter }),
+      User.countDocuments({ createdAt: rangeFilter }),
+      Subscription.countDocuments({ createdAt: rangeFilter }),
       Course.countDocuments({ createdAt: rangeFilter }),
-      Order.countDocuments({ ...testerUserExclusion, createdAt: rangeFilter }),
-      Order.countDocuments({ ...testerUserExclusion, status: 'paid', createdAt: rangeFilter }),
-      Order.countDocuments({ ...testerUserExclusion, status: 'failed', createdAt: rangeFilter }),
-      Order.countDocuments({ ...testerUserExclusion, status: 'pending', createdAt: rangeFilter }),
+      Order.countDocuments({ createdAt: rangeFilter }),
+      Order.countDocuments({ status: 'paid', createdAt: rangeFilter }),
+      Order.countDocuments({ status: 'failed', createdAt: rangeFilter }),
+      Order.countDocuments({ status: 'pending', createdAt: rangeFilter }),
       Order.aggregate([
-        { $match: { ...testerUserExclusion, status: 'paid', createdAt: rangeFilter } },
+        { $match: { status: 'paid', createdAt: rangeFilter } },
         { $group: { _id: null, total: { $sum: '$totalAmount' }, average: { $avg: '$totalAmount' } } },
       ]),
       Order.aggregate([
-        { $match: { ...testerUserExclusion, status: 'paid' } },
+        { $match: { status: 'paid' } },
         { $group: { _id: null, total: { $sum: '$totalAmount' } } },
       ]),
-      Order.aggregate([{ $match: testerUserExclusion }, { $group: { _id: '$status', count: { $sum: 1 } } }]),
-      Order.aggregate([{ $match: testerUserExclusion }, { $group: { _id: '$orderType', count: { $sum: 1 }, amount: { $sum: '$totalAmount' } } }]),
-      Order.aggregate([{ $match: testerUserExclusion }, { $group: { _id: '$phonePePaymentInstrument', count: { $sum: 1 } } }]),
-      Subscription.aggregate([{ $match: testerUserExclusion }, { $group: { _id: '$status', count: { $sum: 1 } } }]),
-      User.aggregate([{ $match: learnerFilter }, { $group: { _id: '$subscriptionStatus', count: { $sum: 1 } } }]),
+      Order.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]),
+      Order.aggregate([{ $group: { _id: '$orderType', count: { $sum: 1 }, amount: { $sum: '$totalAmount' } } }]),
+      Order.aggregate([{ $group: { _id: '$phonePePaymentInstrument', count: { $sum: 1 } } }]),
+      Subscription.aggregate([{ $group: { _id: '$status', count: { $sum: 1 } } }]),
+      User.aggregate([{ $group: { _id: '$subscriptionStatus', count: { $sum: 1 } } }]),
       User.aggregate([
-        { $match: learnerFilter },
         {
           $group: {
             _id: {
@@ -1614,7 +1869,6 @@ app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
         { $sort: { count: -1 } },
       ]),
       User.aggregate([
-        { $match: learnerFilter },
         {
           $bucket: {
             groupBy: '$age',
@@ -1625,7 +1879,7 @@ app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
         },
       ]),
       Progress.aggregate([
-        { $match: { ...testerUserExclusion, lastWatchedAt: rangeFilter } },
+        { $match: { lastWatchedAt: rangeFilter } },
         {
           $group: {
             _id: '$course',
@@ -1658,7 +1912,7 @@ app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
         { $sort: { progressRecords: -1, learnerCount: -1, completedRecords: -1 } },
       ]),
       CourseProgress.aggregate([
-        { $match: { courseTitle: { $nin: [null, ''] }, ...testerUserIdExclusion } },
+        { $match: { courseTitle: { $nin: [null, ''] } } },
         {
           $group: {
             _id: '$courseTitle',
@@ -1685,7 +1939,7 @@ app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
         { $limit: 8 },
       ]),
       Progress.aggregate([
-        { $match: { ...testerUserExclusion, lastWatchedAt: rangeFilter } },
+        { $match: { lastWatchedAt: rangeFilter } },
         {
           $lookup: {
             from: 'users',
@@ -1751,7 +2005,7 @@ app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
         { $limit: 24 },
       ]),
       Progress.aggregate([
-        { $match: { ...testerUserExclusion, lastWatchedAt: rangeFilter } },
+        { $match: { lastWatchedAt: rangeFilter } },
         {
           $group: {
             _id: { course: '$course', lesson: '$lesson' },
@@ -1817,7 +2071,7 @@ app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
         { $limit: 12 },
       ]),
       Progress.aggregate([
-        { $match: { ...testerUserExclusion, lastWatchedAt: rangeFilter } },
+        { $match: { lastWatchedAt: rangeFilter } },
         {
           $group: {
             _id: '$course',
@@ -1858,7 +2112,7 @@ app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
         { $limit: 12 },
       ]),
       Progress.aggregate([
-        { $match: { ...testerUserExclusion, lastWatchedAt: rangeFilter } },
+        { $match: { lastWatchedAt: rangeFilter } },
         {
           $group: {
             _id: null,
@@ -2211,36 +2465,36 @@ app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
         { $sort: { _id: 1 } },
       ]),
       User.aggregate([
-        { $match: learnerRangeFilter },
+        { $match: { createdAt: rangeFilter } },
         { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: ANALYTICS_TIMEZONE } }, count: { $sum: 1 } } },
       ]),
       Subscription.aggregate([
-        { $match: { ...testerUserExclusion, createdAt: rangeFilter } },
+        { $match: { createdAt: rangeFilter } },
         { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: ANALYTICS_TIMEZONE } }, count: { $sum: 1 } } },
       ]),
       Order.aggregate([
-        { $match: { ...testerUserExclusion, status: 'paid', createdAt: rangeFilter } },
+        { $match: { status: 'paid', createdAt: rangeFilter } },
         { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: ANALYTICS_TIMEZONE } }, count: { $sum: 1 } } },
       ]),
       Order.aggregate([
-        { $match: { ...testerUserExclusion, status: 'paid', createdAt: rangeFilter } },
+        { $match: { status: 'paid', createdAt: rangeFilter } },
         { $group: { _id: { $dateToString: { format: '%Y-%m-%d', date: '$createdAt', timezone: ANALYTICS_TIMEZONE } }, total: { $sum: '$totalAmount' } } },
       ]),
-      Subscription.find(testerUserExclusion)
+      Subscription.find()
         .sort({ createdAt: -1 })
         .limit(8)
         .populate('user', 'fullName email mobileNumber subscriptionStatus')
-        .select('user gateway status subscriptionType amount trialStartedAt trialExpiresAt currentPeriodStart currentPeriodEnd nextBillingAt cancelledAt cancelReason razorpaySubscriptionId razorpayStatus phonePeSubscriptionId phonePeMandateId createdAt'),
-      User.find(learnerFilter)
+        .select('user status subscriptionType amount trialStartedAt trialExpiresAt currentPeriodEnd nextBillingAt createdAt'),
+      User.find()
         .sort({ createdAt: -1 })
         .limit(8)
         .select('fullName email mobileNumber avatar gender age subscriptionStatus isMobileVerified createdAt lastActiveAt'),
-      Order.find(testerUserExclusion)
+      Order.find()
         .sort({ createdAt: -1 })
         .limit(8)
         .populate('user', 'fullName email')
         .select('user totalAmount status orderType phonePePaymentInstrument paidAt createdAt'),
-      SubscriptionEvent.find(testerUserExclusion)
+      SubscriptionEvent.find()
         .sort({ createdAt: -1 })
         .limit(8)
         .populate('user', 'fullName email')
@@ -2347,10 +2601,6 @@ app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
     const orderStatusCounts = groupCount(orderStatusBreakdown, '_id');
     const instrumentCounts = groupCount(paymentInstrumentBreakdown, '_id');
     const courseStatusCounts = groupCount(courseStatusRows, '_id');
-    const clarityInsights = await getClarityDashboardInsights().catch((error) => ({
-      configured: Boolean(process.env.CLARITY_API_TOKEN || process.env.CLARITY_DATA_EXPORT_TOKEN),
-      error: error.message,
-    }));
     const ageBucketLabels = {
       5: '5-12',
       13: '13-17',
@@ -2360,6 +2610,15 @@ app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
       45: '45-80',
       'not provided': 'Not provided',
     };
+    let clarity;
+    try {
+      clarity = await getClarityDashboardInsights();
+    } catch (error) {
+      clarity = {
+        configured: false,
+        error: error.message || 'Unable to load Microsoft Clarity data.',
+      };
+    }
 
     res.json({
       range: {
@@ -2390,9 +2649,6 @@ app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
         cancelledUsers,
         expiredUsers,
         pausedSubscriptions,
-        autoPayActiveSubscriptions,
-        cancelledMandates,
-        renewalPendingSubscriptions,
         usersWithoutSubscriptionDoc,
         revenueInRange: rangeRevenue.total || 0,
         averageOrderValue: Math.round(rangeRevenue.average || 0),
@@ -2454,22 +2710,10 @@ app.get('/api/admin/analytics', protectAdmin, async (req, res) => {
       recentEvents,
       recentContactEnquiries,
       videoDownloads: videoDownloadRows,
-      clarity: clarityInsights,
       topSellingCourses: topCourseProgressRows,
       topCourses,
+      clarity,
     });
-  } catch (error) {
-    res.status(500).json({ error: error.message });
-  }
-});
-
-app.get('/api/admin/users', protectAdmin, async (req, res) => {
-  try {
-    const users = await User.find({ isActive: true })
-      .sort({ fullName: 1, email: 1 })
-      .select('fullName email isOnTrial createdAt');
-
-    res.json(users);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -2481,151 +2725,300 @@ app.get('/api/admin/tester-analytics', protectAdmin, async (req, res) => {
     const rangeFilter = { $gte: startDate, $lte: endDate };
     const rangeStartKey = formatDateKey(startDate);
     const rangeEndKey = formatDateKey(endDate);
+    const now = new Date();
+    const activeTodayStart = startOfDay(now);
+    const active7DaysStart = new Date(now.getTime() - 7 * 86400000);
+    const active30DaysStart = new Date(now.getTime() - 30 * 86400000);
+
     const testerRows = await User.find({ isTester: true })
       .sort({ testerSince: -1, createdAt: -1 })
-      .select('fullName email mobileNumber avatar subscriptionStatus isActive isTester testerSince testerAssignedBy testerNotes createdAt lastActiveAt lastLoginAt loginCount purchasedCourses')
+      .select('_id fullName email mobileNumber subscriptionStatus isActive testerSince lastActiveAt')
       .lean();
-    const testerObjectIds = testerRows.map((user) => user._id);
+
     const testerIds = testerRows.map((user) => String(user._id));
+    const testerObjectIds = testerRows.map((user) => user._id);
     const testerIdSet = new Set(testerIds);
-    const analyticsFilter = {
-      userId: { $in: testerIds },
-      $or: [
-        { date: { $gte: rangeStartKey, $lte: rangeEndKey } },
-        { createdAt: rangeFilter },
+    const activeCountSince = (date) => testerRows.filter((user) => new Date(user.lastActiveAt || 0) >= date).length;
+
+    if (!testerRows.length) {
+      return res.json({
+        totals: {
+          testers: 0,
+          activeToday: 0,
+          active7Days: 0,
+          active30Days: 0,
+          watchMinutes: 0,
+          aiMessages: 0,
+        },
+        testers: [],
+        courses: [],
+        recentEvents: [],
+        recentActions: [],
+      });
+    }
+
+    const testerEventMatch = {
+      $and: [
+        {
+          $or: [
+            { userId: { $in: testerIds } },
+            { userId: { $in: testerObjectIds } },
+          ],
+        },
+        {
+          $or: [
+            { date: { $gte: rangeStartKey, $lte: rangeEndKey } },
+            { createdAt: rangeFilter },
+          ],
+        },
       ],
     };
-    const watchEventNames = ['video_start', 'video_progress', 'video_complete', 'video_watch'];
+
     const [
-      activeToday,
-      active7Days,
-      active30Days,
-      watchTotals,
+      watchByTester,
+      aiByTester,
       courseRows,
-      aiRows,
       recentEvents,
-      progressRows,
-      latestActions,
+      recentActions,
     ] = await Promise.all([
-      User.countDocuments({ isTester: true, lastActiveAt: { $gte: new Date(Date.now() - 24 * 60 * 60 * 1000) } }),
-      User.countDocuments({ isTester: true, lastActiveAt: { $gte: new Date(Date.now() - 7 * 24 * 60 * 60 * 1000) } }),
-      User.countDocuments({ isTester: true, lastActiveAt: { $gte: new Date(Date.now() - 30 * 24 * 60 * 60 * 1000) } }),
       AnalyticsEvent.aggregate([
-        { $match: { ...analyticsFilter, event: { $in: watchEventNames } } },
+        {
+          $match: {
+            ...testerEventMatch,
+            event: { $in: ['video_start', 'video_progress', 'video_complete', 'video_watch'] },
+          },
+        },
         {
           $addFields: {
+            testerUserId: { $toString: '$userId' },
             watchedSeconds: { $ifNull: ['$watchSeconds', { $ifNull: ['$watchedSeconds', '$durationSeconds'] }] },
-            completedValue: { $cond: [{ $eq: ['$event', 'video_complete'] }, 1, 0] },
           },
         },
         {
           $group: {
-            _id: null,
-            testerIds: { $addToSet: '$userId' },
-            events: { $sum: 1 },
+            _id: '$testerUserId',
             totalWatchSeconds: { $sum: { $ifNull: ['$watchedSeconds', 0] } },
-            completions: { $sum: '$completedValue' },
           },
         },
       ]),
       AnalyticsEvent.aggregate([
-        { $match: { ...analyticsFilter, event: { $in: watchEventNames } } },
         {
-          $addFields: {
-            watchedSeconds: { $ifNull: ['$watchSeconds', { $ifNull: ['$watchedSeconds', '$durationSeconds'] }] },
+          $match: {
+            ...testerEventMatch,
+            event: { $in: ['ai_message', 'ai_chat_message', 'ai_tutor_message', 'chat_message'] },
+          },
+        },
+        { $addFields: { testerUserId: { $toString: '$userId' } } },
+        { $group: { _id: '$testerUserId', messages: { $sum: 1 } } },
+      ]),
+      CourseProgress.aggregate([
+        {
+          $match: {
+            userId: { $in: testerIds },
+            updatedAt: rangeFilter,
           },
         },
         {
           $group: {
-            _id: { courseId: '$courseId', courseTitle: '$courseTitle' },
+            _id: {
+              courseId: '$courseId',
+              courseTitle: '$courseTitle',
+            },
             testerIds: { $addToSet: '$userId' },
             events: { $sum: 1 },
-            totalWatchSeconds: { $sum: { $ifNull: ['$watchedSeconds', 0] } },
-            lastEventAt: { $max: '$createdAt' },
+            lastEventAt: { $max: '$updatedAt' },
           },
         },
         {
           $project: {
+            _id: 0,
             courseId: '$_id.courseId',
             title: { $ifNull: ['$_id.courseTitle', 'Unknown course'] },
             testerCount: { $size: '$testerIds' },
             events: 1,
-            watchMinutes: { $round: [{ $divide: ['$totalWatchSeconds', 60] }, 1] },
+            watchMinutes: { $literal: 0 },
             lastEventAt: 1,
           },
         },
-        { $sort: { watchMinutes: -1, events: -1, testerCount: -1 } },
-        { $limit: 12 },
+        { $sort: { events: -1, testerCount: -1, lastEventAt: -1 } },
+        { $limit: 25 },
       ]),
       AnalyticsEvent.aggregate([
-        { $match: { ...analyticsFilter, event: { $in: ['ai_tutor_query', 'ai_chat', 'course_ai_query'] } } },
-        { $group: { _id: '$userId', count: { $sum: 1 }, lastUsedAt: { $max: '$createdAt' } } },
-        { $sort: { count: -1, lastUsedAt: -1 } },
-      ]),
-      AnalyticsEvent.find(analyticsFilter)
-        .sort({ createdAt: -1 })
-        .limit(24)
-        .select('event userId userName userEmail courseId courseTitle videoTitle createdAt date')
-        .lean(),
-      Progress.aggregate([
-        { $match: { user: { $in: testerObjectIds } } },
+        { $match: testerEventMatch },
+        { $addFields: { testerUserId: { $toString: '$userId' } } },
+        { $sort: { createdAt: -1 } },
+        { $limit: 30 },
         {
-          $group: {
-            _id: '$user',
-            totalWatchSeconds: { $sum: { $ifNull: ['$watchedSeconds', 0] } },
-            watchedVideos: { $sum: { $cond: [{ $gt: [{ $ifNull: ['$watchedSeconds', 0] }, 0] }, 1, 0] } },
-            completedVideos: { $sum: { $cond: ['$completed', 1, 0] } },
-            lastWatchedAt: { $max: '$lastWatchedAt' },
+          $project: {
+            _id: 1,
+            event: 1,
+            userId: '$testerUserId',
+            userName: 1,
+            userEmail: 1,
+            courseTitle: 1,
+            videoTitle: 1,
+            createdAt: 1,
+            date: 1,
           },
         },
       ]),
-      AdminUserAction.find({ user: { $in: testerObjectIds }, action: { $in: ['tester_enabled', 'tester_disabled'] } })
+      AdminUserAction.find({
+        user: { $in: testerObjectIds },
+        action: { $in: ['tester_enabled', 'tester_disabled'] },
+      })
         .sort({ createdAt: -1 })
-        .limit(20)
-        .populate('user', 'fullName mobileNumber email isTester')
-        .select('user action reason adminSubject previousState nextState createdAt')
+        .limit(25)
+        .populate('user', 'fullName email mobileNumber')
         .lean(),
     ]);
 
-    const progressByUser = new Map(progressRows.map((row) => [String(row._id), row]));
-    const aiByUser = new Map(aiRows.map((row) => [String(row._id), row]));
-    const watchSummary = watchTotals[0] || {};
+    const watchByUser = watchByTester.reduce((acc, row) => {
+      acc[String(row._id)] = Math.round(Number(row.totalWatchSeconds || 0) / 60);
+      return acc;
+    }, {});
+    const aiByUser = aiByTester.reduce((acc, row) => {
+      acc[String(row._id)] = Number(row.messages || 0);
+      return acc;
+    }, {});
+    const testerNameById = testerRows.reduce((acc, user) => {
+      acc[String(user._id)] = user.fullName || user.email || user.mobileNumber || 'Tester';
+      return acc;
+    }, {});
+
     const testers = testerRows.map((user) => {
-      const progress = progressByUser.get(String(user._id)) || {};
-      const ai = aiByUser.get(String(user._id)) || {};
+      const userId = String(user._id);
       return {
         ...user,
-        watchSummary: {
-          watchedMinutes: Math.round(Number(progress.totalWatchSeconds || 0) / 60),
-          watchedVideos: Number(progress.watchedVideos || 0),
-          completedVideos: Number(progress.completedVideos || 0),
-          lastWatchedAt: progress.lastWatchedAt || null,
-        },
-        aiSummary: {
-          messages: Number(ai.count || 0),
-          lastUsedAt: ai.lastUsedAt || null,
-        },
+        watchSummary: { watchedMinutes: watchByUser[userId] || 0 },
+        aiSummary: { messages: aiByUser[userId] || 0 },
       };
     });
 
     res.json({
-      range: { startDate: rangeStartKey, endDate: rangeEndKey },
       totals: {
-        testers: testerRows.length,
-        activeToday,
-        active7Days,
-        active30Days,
-        activeInRange: (watchSummary.testerIds || []).filter((id) => testerIdSet.has(String(id))).length,
-        watchEvents: Number(watchSummary.events || 0),
-        watchMinutes: Math.round(Number(watchSummary.totalWatchSeconds || 0) / 60),
-        completedVideos: Number(watchSummary.completions || 0),
-        aiMessages: aiRows.reduce((sum, row) => sum + Number(row.count || 0), 0),
+        testers: testers.length,
+        activeToday: activeCountSince(activeTodayStart),
+        active7Days: activeCountSince(active7DaysStart),
+        active30Days: activeCountSince(active30DaysStart),
+        watchMinutes: testers.reduce((sum, user) => sum + Number(user.watchSummary?.watchedMinutes || 0), 0),
+        aiMessages: testers.reduce((sum, user) => sum + Number(user.aiSummary?.messages || 0), 0),
       },
       testers,
       courses: courseRows,
-      recentEvents,
-      recentActions: latestActions,
+      recentEvents: recentEvents
+        .map((event) => ({
+          ...event,
+          userName: event.userName || testerNameById[String(event.userId)] || 'Tester',
+        }))
+        .filter((event) => testerIdSet.has(String(event.userId))),
+      recentActions,
     });
+  } catch (error) {
+    res.status(500).json({ error: error.message });
+  }
+});
+
+app.get('/api/admin/ai-chats', protectAdmin, async (req, res) => {
+  try {
+    const limit = Math.min(Math.max(Number(req.query.limit) || 200, 1), 500);
+    const sessions = await AiTutorSession.find()
+      .sort({ lastUpdatedAt: -1, updatedAt: -1, createdAt: -1 })
+      .limit(limit)
+      .populate('user', 'fullName email mobileNumber subscriptionStatus avatar isTester')
+      .populate('course', 'title slug status')
+      .select('user course conversationId activeCourseId currentTopic currentIntent lastWorkflow lastTemplateId messages lastUpdatedAt createdAt updatedAt')
+      .lean();
+
+    const totalSessions = await AiTutorSession.countDocuments();
+    const userKeys = new Set();
+    let totalMessages = 0;
+    sessions.forEach((session) => {
+      totalMessages += Array.isArray(session.messages) ? session.messages.length : 0;
+      const userKey = session.user?._id || session.user?.mobileNumber || session.user?.email;
+      if (userKey) userKeys.add(String(userKey));
+    });
+
+    res.json({
+      sessions,
+      summary: {
+        totalSessions,
+        returnedSessions: sessions.length,
+        users: userKeys.size,
+        messages: totalMessages,
+      },
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message || 'Unable to load Nex AI chat history.' });
+  }
+});
+
+app.get('/api/admin/tester-analytics', protectAdmin, async (req, res) => {
+  try {
+    const testerRows = await User.find({ isTester: true })
+      .sort({ testerSince: -1, createdAt: -1 })
+      .select('fullName email mobileNumber isActive testerSince testerAssignedBy testerNotes lastActiveAt createdAt')
+      .lean();
+    const testerIds = testerRows.map((user) => user._id);
+    const [courseProgressRows, watchRows] = await Promise.all([
+      CourseProgress.aggregate([
+        { $match: { userId: { $in: testerIds.map(String) } } },
+        {
+          $group: {
+            _id: '$userId',
+            courses: { $sum: 1 },
+            averageProgress: { $avg: '$progressPercent' },
+            lastUpdatedAt: { $max: '$updatedAt' },
+          },
+        },
+      ]),
+      Progress.aggregate([
+        { $match: { user: { $in: testerIds } } },
+        {
+          $group: {
+            _id: '$user',
+            totalWatchSeconds: { $sum: { $ifNull: ['$watchedSeconds', 0] } },
+            completedLessons: { $sum: { $cond: ['$completed', 1, 0] } },
+            lastWatchedAt: { $max: '$lastWatchedAt' },
+          },
+        },
+      ]),
+    ]);
+    const courseProgressByUser = new Map(courseProgressRows.map((row) => [String(row._id), row]));
+    const watchByUser = new Map(watchRows.map((row) => [String(row._id), row]));
+    const testers = testerRows.map((user) => {
+      const courseProgress = courseProgressByUser.get(String(user._id)) || {};
+      const watch = watchByUser.get(String(user._id)) || {};
+      return {
+        ...user,
+        courseCount: Number(courseProgress.courses || 0),
+        averageProgress: Math.round(Number(courseProgress.averageProgress || 0)),
+        watchedMinutes: Math.round(Number(watch.totalWatchSeconds || 0) / 60),
+        completedLessons: Number(watch.completedLessons || 0),
+        lastActivityAt: watch.lastWatchedAt || courseProgress.lastUpdatedAt || user.lastActiveAt || null,
+      };
+    });
+    res.json({
+      summary: {
+        testerCount: testers.length,
+        activeTesterCount: testers.filter((user) => user.isActive !== false).length,
+      },
+      testers,
+    });
+  } catch (error) {
+    res.status(500).json({ error: error.message || 'Unable to load tester analytics.' });
+  }
+});
+
+app.get('/api/admin/users', protectAdmin, async (req, res) => {
+  try {
+    const audience = String(req.query?.audience || 'learners').trim().toLowerCase();
+    const userFilter = audience === 'testers' ? { isTester: true } : { isTester: { $ne: true } };
+    if (req.query?.includeInactive !== '1') userFilter.isActive = true;
+    const users = await User.find(userFilter)
+      .sort({ fullName: 1, email: 1 })
+      .select('fullName email mobileNumber isOnTrial subscriptionStatus isTester testerSince testerAssignedBy testerNotes createdAt');
+
+    res.json(users);
   } catch (error) {
     res.status(500).json({ error: error.message });
   }
@@ -2638,14 +3031,14 @@ app.post('/api/admin/users', protectAdmin, async (req, res) => {
     const rawMobile = String(req.body?.mobileNumber || '').replace(/\D/g, '');
     const mobileNumber = rawMobile.length === 10 ? `91${rawMobile}` : rawMobile;
     const password = String(req.body?.password || '');
+    const isTester = req.body?.isTester === true;
+    const testerNotes = String(req.body?.testerNotes || req.body?.notes || '').trim().slice(0, 500) || null;
+    const adminSubject = req.admin?.sub || req.admin?.email || 'admin';
     const courseId = String(req.body?.courseId || '').trim();
     const courseAccessType = String(req.body?.courseAccessType || 'permanent').trim().toLowerCase();
     const courseAccessDays = Math.min(365, Math.max(1, Number.parseInt(req.body?.courseAccessDays, 10) || 7));
-    const isTester = req.body?.isTester === true;
-    const testerNotes = String(req.body?.testerNotes || '').trim().slice(0, 500);
-    const adminSubject = req.admin?.sub || req.admin?.email || 'admin';
 
-    if (fullName.length < 2) return res.status(400).json({ error: `Enter a ${isTester ? 'test account' : 'learner'} name of at least 2 characters.` });
+    if (fullName.length < 2) return res.status(400).json({ error: 'Enter a learner name of at least 2 characters.' });
     if (!/^\d{12,15}$/.test(mobileNumber)) return res.status(400).json({ error: 'Enter a valid mobile number including country code.' });
     if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return res.status(400).json({ error: 'Enter a valid email address.' });
     if (password.length < 8 || password.length > 72) return res.status(400).json({ error: 'Temporary password must contain 8 to 72 characters.' });
@@ -2669,6 +3062,10 @@ app.post('/api/admin/users', protectAdmin, async (req, res) => {
       isMobileVerified: req.body?.isMobileVerified === true,
       isEmailVerified: Boolean(email && req.body?.isEmailVerified === true),
       isActive: true,
+      isTester,
+      testerSince: isTester ? new Date() : null,
+      testerAssignedBy: isTester ? String(adminSubject) : null,
+      testerNotes: isTester ? testerNotes : null,
       isOnTrial: false,
       subscriptionStatus: 'none',
       subscriptionExpiry: null,
@@ -2679,14 +3076,10 @@ app.post('/api/admin/users', protectAdmin, async (req, res) => {
         grantedAt: new Date(),
         expiresAt: courseAccessType === 'permanent' ? null : new Date(Date.now() + (courseAccessType === 'yearly' ? 365 : courseAccessDays) * 86400000),
       }] : [],
-      isTester,
-      testerSince: isTester ? new Date() : null,
-      testerAssignedBy: isTester ? adminSubject : null,
-      testerNotes: isTester ? (testerNotes || 'Planted test account created from admin panel') : '',
     });
 
     return res.status(201).json({
-      message: isTester ? 'Test account created successfully.' : 'Learner ID created successfully.',
+      message: 'Learner ID created successfully.',
       user: {
         _id: user._id,
         fullName: user.fullName,
@@ -2696,19 +3089,19 @@ app.post('/api/admin/users', protectAdmin, async (req, res) => {
         subscriptionExpiry: user.subscriptionExpiry,
         purchasedCourses: user.purchasedCourses,
         courseEntitlements: user.courseEntitlements,
-        isMobileVerified: user.isMobileVerified,
-        isEmailVerified: user.isEmailVerified,
-        isActive: user.isActive,
         isTester: user.isTester,
         testerSince: user.testerSince,
         testerAssignedBy: user.testerAssignedBy,
         testerNotes: user.testerNotes,
+        isMobileVerified: user.isMobileVerified,
+        isEmailVerified: user.isEmailVerified,
+        isActive: user.isActive,
         createdAt: user.createdAt,
       },
     });
   } catch (error) {
-    if (error?.code === 11000) return res.status(409).json({ error: 'An account already exists with this mobile number or email.' });
-    return res.status(500).json({ error: 'Unable to create the account.' });
+    if (error?.code === 11000) return res.status(409).json({ error: 'A learner already exists with this mobile number or email.' });
+    return res.status(500).json({ error: 'Unable to create the learner ID.' });
   }
 });
 
@@ -2763,7 +3156,17 @@ app.patch('/api/admin/users/:id/courses', protectAdmin, async (req, res) => {
 app.get('/api/admin/user-management', protectAdmin, async (req, res) => {
   try {
     const audience = String(req.query?.audience || 'learners').trim().toLowerCase();
-    const userFilter = audience === 'testers' ? { isTester: true } : { isTester: { $ne: true } };
+    const requestedPlatform = String(req.query?.platform || '').trim().toLowerCase();
+    if (requestedPlatform && !['ios', 'android'].includes(requestedPlatform)) {
+      return res.status(400).json({ error: 'Platform must be ios or android.' });
+    }
+    const platformUserIds = requestedPlatform
+      ? await Session.distinct('user', { platform: requestedPlatform })
+      : null;
+    const userFilter = {
+      ...(audience === 'testers' ? { isTester: true } : {}),
+      ...(platformUserIds ? { _id: { $in: platformUserIds } } : {}),
+    };
     const normalizeAdminIdentityEmail = (value) => String(value || '').trim().toLowerCase();
     const normalizeAdminIdentityMobile = (value) => {
       const digits = String(value || '').replace(/\D/g, '');
@@ -2785,10 +3188,10 @@ app.get('/api/admin/user-management', protectAdmin, async (req, res) => {
       return index;
     };
     const watchEventNames = ['video_start', 'video_progress', 'video_complete', 'video_watch'];
-    const [users, progressRows, progressWatchRows, analyticsWatchRows, latestSessionRows, latestPresenceRows] = await Promise.all([
+    const [users, progressRows, progressWatchRows, analyticsWatchRows, latestSessionRows, latestPresenceRows, subscriptions, razorpayBillings, googlePlaySubscriptions, appleSubscriptions, mobileSessionRows] = await Promise.all([
       User.find(userFilter)
         .sort({ createdAt: -1 })
-        .select('fullName email mobileNumber avatar gender age subscriptionStatus subscriptionExpiry purchasedCourses courseEntitlements isMobileVerified isEmailVerified isActive bannedAt banReason deletedAt deletedBy deletionReason marketingOptIn isTester testerSince testerAssignedBy testerNotes createdAt lastActiveAt lastLoginAt loginCount')
+        .select('fullName email mobileNumber avatar gender age subscriptionId subscriptionStatus subscriptionExpiry purchasedCourses courseEntitlements isMobileVerified isEmailVerified isActive isTester testerSince testerAssignedBy testerNotes bannedAt banReason deletedAt deletedBy deletionReason marketingOptIn createdAt lastActiveAt lastLoginAt loginCount')
         .lean(),
       CourseProgress.aggregate([
         { $match: { userId: { $nin: [null, ''] } } },
@@ -2816,7 +3219,7 @@ app.get('/api/admin/user-management', protectAdmin, async (req, res) => {
             courseId: '$_id.courseId',
             courseTitle: { $ifNull: ['$_id.courseTitle', 'Untitled course'] },
             progressRecords: 1,
-            completedCount: { $ifNull: ['$completedCount', 0] },
+            completedCount: { $ifNull: ['$completedCount'   , 0] },
             progressPercent: { $ifNull: ['$progressPercent', 0] },
             totalVideos: { $ifNull: ['$totalVideos', 0] },
             lastWatchedVideoId: 1,
@@ -2893,7 +3296,7 @@ app.get('/api/admin/user-management', protectAdmin, async (req, res) => {
         },
       ]),
       Session.aggregate([
-        { $match: { ipAddress: { $nin: [null, ''] } } },
+        { $match: { ipAddress: { $nin: [null, ''] }, ...(requestedPlatform ? { platform: requestedPlatform } : {}) } },
         { $sort: { lastPingAt: -1, loggedInAt: -1 } },
         {
           $group: {
@@ -2901,93 +3304,72 @@ app.get('/api/admin/user-management', protectAdmin, async (req, res) => {
             ipAddress: { $first: '$ipAddress' },
             platform: { $first: '$platform' },
             deviceName: { $first: '$deviceName' },
+            deviceModel: { $first: '$deviceModel' },
+            osVersion: { $first: '$osVersion' },
+            appVersion: { $first: '$appVersion' },
+            appBuild: { $first: '$appBuild' },
             recordedAt: { $first: { $ifNull: ['$lastPingAt', '$loggedInAt'] } },
           },
         },
-        { $project: { _id: 0, userId: { $toString: '$_id' }, ipAddress: 1, platform: 1, deviceName: 1, recordedAt: 1 } },
+        { $project: { _id: 0, userId: { $toString: '$_id' }, ipAddress: 1, platform: 1, deviceName: 1, deviceModel: 1, osVersion: 1, appVersion: 1, appBuild: 1, recordedAt: 1 } },
       ]),
       Session.aggregate([
-        { $match: { loggedOutAt: null } },
+        { $match: { loggedOutAt: null, ...(requestedPlatform ? { platform: requestedPlatform } : {}) } },
         { $group: { _id: '$user', lastPingAt: { $max: '$lastPingAt' } } },
         { $project: { _id: 0, userId: { $toString: '$_id' }, lastPingAt: 1 } },
       ]),
+      Subscription.find()
+        .select('user gateway adminBillingSubscriptionId razorpaySubscriptionId razorpayMode razorpayStatus phonePeSubscriptionId phonePeMandateId phonePeStatus status subscriptionType trialStartedAt trialExpiresAt currentPeriodStart currentPeriodEnd cancelledAt cancelReason amount frequency nextBillingAt createdAt')
+        .lean(),
+      RazorpayBilling.find()
+        .select('_id mode phase subscriptionId paymentType trialAmount monthlyAmount annualAmount recurringAmount trialEnd trialAccessEnd createdAt updatedAt')
+        .lean(),
+      GooglePlaySubscription.find()
+        .select('user productId packageName basePlanId offerId latestOrderId subscriptionState acknowledgementState entitlementState entitlementActive expiresAt autoRenewEnabled lastVerifiedAt createdAt updatedAt')
+        .lean(),
+      AppleSubscription.find()
+        .select('user productId originalTransactionId latestTransactionId environment entitlementState entitlementActive purchasedAt expiresAt gracePeriodExpiresAt autoRenewEnabled billingRetry revokedAt lastVerifiedAt createdAt updatedAt')
+        .lean(),
+      requestedPlatform ? Session.aggregate([
+        { $match: { platform: requestedPlatform } },
+        { $sort: { lastPingAt: -1, loggedInAt: -1 } },
+        {
+          $group: {
+            _id: '$user',
+            platform: { $first: '$platform' },
+            deviceName: { $first: '$deviceName' },
+            deviceModel: { $first: '$deviceModel' },
+            osVersion: { $first: '$osVersion' },
+            appVersion: { $first: '$appVersion' },
+            appBuild: { $first: '$appBuild' },
+            firstSeenAt: { $min: '$loggedInAt' },
+            lastSeenAt: { $max: { $ifNull: ['$lastPingAt', '$loggedInAt'] } },
+            sessionCount: { $sum: 1 },
+            activeSessionCount: { $sum: { $cond: [{ $eq: ['$loggedOutAt', null] }, 1, 0] } },
+            pushEnabled: { $max: { $cond: [{ $and: [{ $ne: ['$deviceToken', null] }, { $ne: ['$deviceToken', ''] }] }, 1, 0] } },
+          },
+        },
+        {
+          $project: {
+            _id: 0,
+            userId: { $toString: '$_id' },
+            platform: 1,
+            deviceName: 1,
+            deviceModel: 1,
+            osVersion: 1,
+            appVersion: 1,
+            appBuild: 1,
+            firstSeenAt: 1,
+            lastSeenAt: 1,
+            sessionCount: 1,
+            activeSessionCount: 1,
+            pushEnabled: { $eq: ['$pushEnabled', 1] },
+          },
+        },
+      ]) : Promise.resolve([]),
     ]);
 
     const userIds = new Set(users.map((user) => String(user._id)));
-    const userObjectIds = users.map((user) => user._id);
-    const [subscriptionRows, razorpayBillingRows] = await Promise.all([
-      Subscription.find({ user: { $in: userObjectIds } })
-        .sort({ createdAt: -1 })
-        .select('user gateway status subscriptionType amount trialStartedAt trialExpiresAt trialConverted currentPeriodStart currentPeriodEnd nextBillingAt cancelledAt cancelReason razorpaySubscriptionId razorpayStatus phonePeSubscriptionId phonePeMandateId phonePeAuthRequestId createdAt updatedAt')
-        .lean(),
-      RazorpayBilling.find({ _id: { $in: userObjectIds } })
-        .select('_id mode phase subscriptionId paymentType trialAmount monthlyAmount annualAmount recurringAmount planId trialEnd trialAccessEnd createdAt updatedAt')
-        .lean(),
-    ]);
-    const subscriptionByUser = subscriptionRows.reduce((acc, row) => {
-      const key = String(row.user);
-      if (!acc[key]) acc[key] = row;
-      return acc;
-    }, {});
-    const razorpayBillingByUser = razorpayBillingRows.reduce((acc, row) => {
-      acc[String(row._id)] = row;
-      return acc;
-    }, {});
-    const buildBillingSummary = (user) => {
-      const subscription = subscriptionByUser[String(user._id)] || null;
-      const razorpayBilling = razorpayBillingByUser[String(user._id)] || null;
-      const gateway = subscription?.gateway || (razorpayBilling?.subscriptionId ? 'razorpay' : null);
-      const providerStatus = subscription?.razorpayStatus || subscription?.status || razorpayBilling?.phase || null;
-      const providerStatusText = String(providerStatus || '').toLowerCase();
-      const hasRazorpayMandate = Boolean(subscription?.razorpaySubscriptionId || razorpayBilling?.subscriptionId);
-      const hasPhonePeMandate = Boolean(subscription?.phonePeMandateId || subscription?.phonePeSubscriptionId);
-      const isCancelled = Boolean(subscription?.cancelledAt)
-        || ['cancelled', 'canceled', 'expired', 'halted'].includes(providerStatusText)
-        || razorpayBilling?.phase === 'closed';
-      const autoRenewEnabled = !isCancelled && (
-        (gateway === 'phonepe' && hasPhonePeMandate)
-        || (gateway === 'razorpay' && hasRazorpayMandate && (
-          ['active', 'authenticated', 'ready'].includes(providerStatusText)
-          || ['ready'].includes(String(razorpayBilling?.phase || '').toLowerCase())
-        ))
-      );
-      const terminalMandateStatus = ['expired', 'halted'].includes(providerStatusText)
-        ? providerStatusText
-        : 'cancelled';
-      const mandateStatus = isCancelled
-        ? terminalMandateStatus
-        : autoRenewEnabled
-          ? 'active'
-          : (hasPhonePeMandate || hasRazorpayMandate)
-            ? 'pending'
-            : 'not_started';
-
-      return {
-        gateway,
-        providerStatus,
-        subscriptionStatus: subscription?.status || user.subscriptionStatus || null,
-        subscriptionType: subscription?.subscriptionType || razorpayBilling?.paymentType || null,
-        amount: subscription?.amount || razorpayBilling?.recurringAmount || razorpayBilling?.monthlyAmount || null,
-        autoRenewEnabled,
-        mandateStatus,
-        subscriptionStartedAt: subscription?.currentPeriodStart || subscription?.trialStartedAt || subscription?.createdAt || razorpayBilling?.createdAt || null,
-        trialStartedAt: subscription?.trialStartedAt || null,
-        trialExpiresAt: subscription?.trialExpiresAt || razorpayBilling?.trialEnd || user.subscriptionExpiry || null,
-        currentPeriodStart: subscription?.currentPeriodStart || null,
-        currentPeriodEnd: subscription?.currentPeriodEnd || null,
-        nextBillingAt: subscription?.nextBillingAt || subscription?.currentPeriodEnd || null,
-        cancelledAt: subscription?.cancelledAt || null,
-        cancelReason: subscription?.cancelReason || null,
-        razorpaySubscriptionId: subscription?.razorpaySubscriptionId || razorpayBilling?.subscriptionId || null,
-        phonePeSubscriptionId: subscription?.phonePeSubscriptionId || null,
-        phonePeMandateId: subscription?.phonePeMandateId || null,
-        phonePeAuthRequestId: subscription?.phonePeAuthRequestId || null,
-        billingPhase: razorpayBilling?.phase || null,
-        billingMode: razorpayBilling?.mode || null,
-        planId: razorpayBilling?.planId || null,
-        updatedAt: subscription?.updatedAt || razorpayBilling?.updatedAt || null,
-      };
-    };
     const usersByEmail = buildUniqueIdentityIndex(users, (user) => normalizeAdminIdentityEmail(user.email));
     const usersByMobile = buildUniqueIdentityIndex(users, (user) => normalizeAdminIdentityMobile(user.mobileNumber));
     const progressByUser = progressRows.reduce((acc, row) => {
@@ -3019,6 +3401,120 @@ app.get('/api/admin/user-management', protectAdmin, async (req, res) => {
       acc[row.userId] = presenceFromPing(row.lastPingAt);
       return acc;
     }, {});
+    const mobileSessionByUser = mobileSessionRows.reduce((acc, row) => {
+      acc[row.userId] = row;
+      return acc;
+    }, {});
+    const subscriptionByUser = subscriptions.reduce((acc, row) => {
+      if (row.user) acc[String(row.user)] = row;
+      return acc;
+    }, {});
+    const subscriptionById = subscriptions.reduce((acc, row) => {
+      if (row._id) acc[String(row._id)] = row;
+      return acc;
+    }, {});
+    const razorpayBillingByUser = razorpayBillings.reduce((acc, row) => {
+      if (row._id) acc[String(row._id)] = row;
+      return acc;
+    }, {});
+    const googlePlayByUser = googlePlaySubscriptions.reduce((acc, row) => {
+      if (row.user) acc[String(row.user)] = row;
+      return acc;
+    }, {});
+    const appleByUser = appleSubscriptions.reduce((acc, row) => {
+      if (row.user) acc[String(row.user)] = row;
+      return acc;
+    }, {});
+    const billingSummaryForUser = (user) => {
+      const userId = String(user._id);
+      const subscription = subscriptionByUser[userId] || subscriptionById[String(user.subscriptionId || '')] || null;
+      const razorpayBilling = razorpayBillingByUser[userId] || null;
+      const googlePlayRecord = googlePlayByUser[userId] || null;
+      const appleRecord = appleByUser[userId] || null;
+      const googlePlay = hasStoreBillingEvidence('google_play', googlePlayRecord) ? googlePlayRecord : null;
+      const apple = hasStoreBillingEvidence('app_store', appleRecord) ? appleRecord : null;
+      const storeSubscription = apple?.entitlementActive
+        ? { provider: 'app_store', record: apple }
+        : googlePlay?.entitlementActive
+          ? { provider: 'google_play', record: googlePlay }
+          : apple
+            ? { provider: 'app_store', record: apple }
+            : googlePlay
+              ? { provider: 'google_play', record: googlePlay }
+              : null;
+      if (storeSubscription) {
+        const record = storeSubscription.record;
+        const isApple = storeSubscription.provider === 'app_store';
+        const entitlementState = String(record.entitlementState || 'UNKNOWN').toUpperCase();
+        const inGracePeriod = entitlementState === 'GRACE_PERIOD';
+        const periodEnd = inGracePeriod && isApple
+          ? record.gracePeriodExpiresAt || record.expiresAt
+          : record.expiresAt;
+        return {
+          gateway: storeSubscription.provider,
+          subscriptionStatus: record.entitlementActive ? 'active' : ['EXPIRED', 'REVOKED', 'REFUNDED'].includes(entitlementState) ? 'expired' : (user.subscriptionStatus || 'none'),
+          subscriptionType: isApple ? record.productId : (record.basePlanId || record.productId),
+          mandateStatus: null,
+          providerStatus: isApple ? entitlementState : (record.subscriptionState || entitlementState),
+          billingPhase: isApple && record.billingRetry ? 'billing_retry' : record.acknowledgementState || null,
+          autoRenewEnabled: record.autoRenewEnabled === true,
+          subscriptionStartedAt: record.purchasedAt || record.createdAt || null,
+          trialStartedAt: null,
+          trialExpiresAt: null,
+          nextBillingAt: record.autoRenewEnabled ? periodEnd : null,
+          cancelledAt: record.revokedAt || null,
+          cancelReason: null,
+          amount: 0,
+          currentPeriodEnd: periodEnd || null,
+          inGracePeriod,
+          graceExpiresAt: inGracePeriod ? periodEnd : null,
+          productId: record.productId || null,
+          basePlanId: record.basePlanId || null,
+          offerId: record.offerId || null,
+          packageName: record.packageName || null,
+          providerOrderId: isApple ? (record.latestTransactionId || record.originalTransactionId) : record.latestOrderId,
+          acknowledgementState: record.acknowledgementState || null,
+          lastVerifiedAt: record.lastVerifiedAt || null,
+          environment: record.environment || null,
+        };
+      }
+      const gateway = subscription?.gateway
+        || (razorpayBilling?.subscriptionId ? 'razorpay' : null);
+      if (!subscription && !razorpayBilling) return null;
+      return {
+        gateway,
+        subscriptionStatus: subscription?.status || user.subscriptionStatus || 'none',
+        subscriptionType: subscription?.subscriptionType || razorpayBilling?.paymentType || null,
+        mandateStatus: gateway === 'razorpay'
+          ? (subscription?.razorpayStatus || null)
+          : gateway === 'phonepe' && subscription?.phonePeMandateId
+            ? (subscription.phonePeStatus || null)
+            : null,
+        providerStatus: gateway === 'razorpay'
+          ? (subscription?.razorpayStatus || null)
+          : gateway === 'phonepe'
+            ? (subscription?.phonePeStatus || null)
+            : null,
+        billingPhase: razorpayBilling?.phase || null,
+        autoRenewEnabled: Boolean(
+          (gateway === 'razorpay' && subscription?.razorpaySubscriptionId && !['cancelled', 'completed', 'expired', 'halted'].includes(String(subscription.razorpayStatus || '').toLowerCase()))
+          || (gateway === 'phonepe' && subscription?.phonePeMandateId && !subscription.cancelledAt)
+        ),
+        subscriptionStartedAt: subscription?.currentPeriodStart || subscription?.trialStartedAt || subscription?.createdAt || razorpayBilling?.createdAt || null,
+        trialStartedAt: subscription?.trialStartedAt || null,
+        trialExpiresAt: subscription?.trialExpiresAt || razorpayBilling?.trialAccessEnd || razorpayBilling?.trialEnd || null,
+        nextBillingAt: subscription?.nextBillingAt || null,
+        cancelledAt: subscription?.cancelledAt || null,
+        cancelReason: subscription?.cancelReason || null,
+        amount: subscription?.amount || razorpayBilling?.recurringAmount || razorpayBilling?.monthlyAmount || razorpayBilling?.annualAmount || razorpayBilling?.trialAmount || 0,
+        currentPeriodEnd: subscription?.currentPeriodEnd || null,
+        inGracePeriod: false,
+        graceExpiresAt: null,
+        razorpaySubscriptionId: subscription?.razorpaySubscriptionId || razorpayBilling?.subscriptionId || null,
+        phonePeSubscriptionId: subscription?.phonePeSubscriptionId || null,
+        phonePeMandateId: subscription?.phonePeMandateId || null,
+      };
+    };
 
     res.json(users.map((user) => {
       const userProgress = progressByUser[String(user._id)] || [];
@@ -3059,7 +3555,7 @@ app.get('/api/admin/user-management', protectAdmin, async (req, res) => {
         ...user,
         presence: presenceByUser[String(user._id)] || { isOnline: false, lastSeenAt: user.lastActiveAt || null },
         networkSummary: latestSessionByUser[String(user._id)] || null,
-        billingSummary: buildBillingSummary(user),
+        mobileSession: mobileSessionByUser[String(user._id)] || null,
         progressCourses: userProgress,
         progressSummary: {
           totalCourses: progressCourseCount,
@@ -3076,6 +3572,7 @@ app.get('/api/admin/user-management', protectAdmin, async (req, res) => {
           completedVideos: Number(watch.completedVideos || 0),
           lastWatchedAt: watch.lastWatchedAt || null,
         },
+        billingSummary: billingSummaryForUser(user),
       };
     }));
   } catch (error) {
@@ -3132,44 +3629,44 @@ app.patch('/api/admin/users/:id/tester', protectAdmin, async (req, res) => {
       return res.status(400).json({ error: 'Invalid user id' });
     }
     const action = String(req.body?.action || '').trim().toLowerCase();
-    const notes = String(req.body?.notes || '').trim().slice(0, 500) || null;
-    if (!['enable', 'disable'].includes(action)) {
-      return res.status(400).json({ error: 'Action must be enable or disable.' });
+    if (action && !['enable', 'disable'].includes(action)) {
+      return res.status(400).json({ error: 'Action must be enable or disable' });
     }
+    const enabling = action ? action === 'enable' : req.body?.enabled !== false && req.body?.isTester !== false;
+    const testerNotes = String(req.body?.testerNotes || req.body?.notes || '').trim().slice(0, 500) || null;
+    const reason = String(req.body?.reason || (enabling ? 'Marked as tester' : 'Removed tester access')).trim().slice(0, 500);
+    const adminSubject = req.admin?.sub || req.admin?.email || 'admin';
     const user = await User.findById(req.params.id);
     if (!user) return res.status(404).json({ error: 'User not found' });
     if (user.deletedAt) return res.status(409).json({ error: 'Restore this user before changing tester status.' });
-    const adminSubject = req.admin?.sub || req.admin?.email || 'admin';
     const previousState = {
-      isTester: Boolean(user.isTester),
+      isTester: user.isTester,
       testerSince: user.testerSince,
       testerAssignedBy: user.testerAssignedBy,
       testerNotes: user.testerNotes,
     };
-    const enabling = action === 'enable';
     user.isTester = enabling;
     user.testerSince = enabling ? (user.testerSince || new Date()) : null;
-    user.testerAssignedBy = enabling ? adminSubject : null;
-    user.testerNotes = enabling ? notes : null;
+    user.testerAssignedBy = enabling ? String(adminSubject) : null;
+    user.testerNotes = enabling ? testerNotes : null;
     await user.save();
-    const nextState = {
-      isTester: Boolean(user.isTester),
-      testerSince: user.testerSince,
-      testerAssignedBy: user.testerAssignedBy,
-      testerNotes: user.testerNotes,
-    };
     await AdminUserAction.create({
       user: user._id,
       action: enabling ? 'tester_enabled' : 'tester_disabled',
-      reason: notes || (enabling ? 'Tester access enabled by admin' : 'Tester access removed by admin'),
+      reason,
       previousState,
-      nextState,
+      nextState: {
+        isTester: user.isTester,
+        testerSince: user.testerSince,
+        testerAssignedBy: user.testerAssignedBy,
+        testerNotes: user.testerNotes,
+      },
       adminSubject,
     });
-    res.json({
-      message: enabling ? 'Learner moved to tester analytics.' : 'Tester status removed.',
-      user: { _id: user._id, ...nextState },
-    });
+    const updatedUser = await User.findById(user._id)
+      .select('fullName email mobileNumber isTester testerSince testerAssignedBy testerNotes')
+      .lean();
+    res.json({ message: enabling ? 'Learner marked as tester.' : 'Tester access removed.', user: updatedUser });
   } catch (error) {
     res.status(error.statusCode || 500).json({ error: error.message });
   }
@@ -3543,19 +4040,15 @@ app.get('/api/courses/checkout-summary', async (req, res) => {
 
 app.get('/api/courses', async (req, res) => {
   try {
-    const summaryOnly = req.query?.summary === '1';
-    const cacheKey = `courses:published:list:v12:${summaryOnly ? 'summary' : 'full'}`;
+    const cacheKey = 'courses:published:list:v11';
     const cached = await getCachedPublicRead(cacheKey);
     if (cached) {
       setPublicReadCacheHeaders(res, true);
       return res.json(cached);
     }
 
-    const courseProjection = summaryOnly
-      ? 'title slug description category thumbnail.mimeType thumbnailHorizontal.mimeType thumbnailVertical.mimeType thumbnailUrl thumbnailVerticalUrl averageRating totalWishlisted totalStarted totalCompleted completionRate publishedAt createdAt videos._id'
-      : 'title slug description category thumbnail.mimeType thumbnailHorizontal.mimeType thumbnailVertical.mimeType thumbnailUrl thumbnailVerticalUrl averageRating totalWishlisted totalStarted totalCompleted completionRate publishedAt createdAt videos._id videos.title videos.thumbnail.mimeType videos.thumbnailUrl videos.thumbnailVerticalUrl';
     const courseDocuments = await Course.find({ status: 'published' })
-      .select(courseProjection)
+      .select('title slug description category thumbnail.mimeType thumbnailHorizontal.mimeType thumbnailVertical.mimeType thumbnailUrl thumbnailVerticalUrl averageRating totalWishlisted totalStarted totalCompleted completionRate publishedAt createdAt videos._id videos.title videos.thumbnail.mimeType videos.thumbnailUrl videos.thumbnailVerticalUrl')
       .populate('category', 'name slug isActive')
       .sort({ publishedAt: -1, createdAt: -1 })
       .limit(100)
@@ -3589,14 +4082,7 @@ app.get('/api/courses', async (req, res) => {
       delete course.thumbnail;
       delete course.thumbnailHorizontal;
       delete course.thumbnailVertical;
-      return {
-        ...course,
-        thumbnailUrl,
-        thumbnailVerticalUrl,
-        ...(summaryOnly ? {} : { videos: previewVideos }),
-        lessonCount,
-        videoCount: lessonCount,
-      };
+      return { ...course, thumbnailUrl, thumbnailVerticalUrl, videos: previewVideos, lessonCount, videoCount: lessonCount };
     });
 
     await setCachedPublicRead(cacheKey, courses);
@@ -3618,6 +4104,7 @@ app.post('/api/courses', protectAdmin, async (req, res) => {
     }
 
     const sanitizedVideos = sanitizeCourseVideos(req.body.videos);
+    assertPublishedVideoDurations(req.body.status || 'draft', sanitizedVideos);
 
     if (!sanitizedVideos) {
       return res.status(400).json({ error: 'Every lesson must include a valid permanent video reference' });
@@ -3636,8 +4123,12 @@ app.post('/api/courses', protectAdmin, async (req, res) => {
     const courseThumbnailVerticalUrl = savedVerticalThumbnailUrl
       || (embeddedVerticalThumbnail ? null : sanitizeCourseThumbnailUrl(req.body.thumbnailVerticalUrl));
 
+    if (req.body.accessType !== undefined && !['free', 'premium'].includes(req.body.accessType)) return res.status(400).json({ error: 'Invalid course access type' });
+    if (req.body.publicPreviewEnabled !== undefined && typeof req.body.publicPreviewEnabled !== 'boolean') return res.status(400).json({ error: 'publicPreviewEnabled must be a boolean' });
     const course = new Course({
       _id: courseId,
+      accessType: req.body.accessType || 'premium',
+      publicPreviewEnabled: req.body.publicPreviewEnabled === true,
       title: req.body.title,
       slug: req.body.slug,
       description: req.body.description,
@@ -3652,7 +4143,12 @@ app.post('/api/courses', protectAdmin, async (req, res) => {
     });
     const savedCourse = await course.save();
     await clearPublicCourseCaches();
-    res.status(201).json(savedCourse);
+    const notificationBroadcast = await broadcastCourseChange(
+      savedCourse,
+      'new',
+      req.admin?.sub || req.admin?.email || 'admin'
+    );
+    res.status(201).json({ ...savedCourse.toObject(), notificationBroadcast });
   } catch (error) {
     if (error.code === 11000) {
       return res.status(409).json({ error: 'A course with this slug already exists' });
@@ -3684,89 +4180,85 @@ app.post('/api/courses', protectAdmin, async (req, res) => {
 app.get('/api/admin/courses', protectAdmin, async (req, res) => {
   try {
     const query = Course.find();
-    if (req.query.summary === '1') {
-      query.select('title slug status category createdAt updatedAt thumbnailUrl thumbnailVerticalUrl totalStarted totalCompleted completionRate totalWatchMinutes averageProgress videos._id videos.title videos.videoUrl videos.embedUrl videos.bunnyVideoId videos.awsKey videos.playbackUrl videos.thumbnailUrl');
+    const includeSummary = req.query.summary === '1';
+    if (includeSummary) {
+      query.select('title slug status category totalStarted totalCompleted averageProgress completionRate createdAt updatedAt thumbnailUrl thumbnailVerticalUrl videos._id videos.videoUrl videos.embedUrl videos.bunnyVideoId videos.thumbnailUrl');
     }
     const courses = await query
       .populate('category', 'name slug isActive')
       .sort({ createdAt: -1 })
       .lean();
-
-    if (req.query.summary !== '1' || !courses.length) {
-      return res.json(courses.map((course) => ({
-        ...course,
-        videoCount: Array.isArray(course.videos) ? course.videos.length : 0,
-      })));
-    }
-
-    const courseIds = courses.map((course) => course._id).filter(Boolean);
-    const [lessonProgressRows, courseProgressRows] = await Promise.all([
-      Progress.aggregate([
-        { $match: { course: { $in: courseIds } } },
+    let lessonProgressRows = [];
+    let courseProgressRows = [];
+    if (includeSummary && typeof Progress !== 'undefined' && typeof CourseProgress !== 'undefined') {
+      [lessonProgressRows, courseProgressRows] = await Promise.all([
+        Progress.aggregate([
         {
           $group: {
             _id: '$course',
             learnerIds: { $addToSet: '$user' },
+            completedLessons: { $sum: { $cond: ['$completed', 1, 0] } },
             watchedSeconds: { $sum: { $ifNull: ['$watchedSeconds', 0] } },
-            completedRecords: { $sum: { $cond: ['$completed', 1, 0] } },
-            progressRecords: { $sum: 1 },
+            lastWatchedAt: { $max: '$lastWatchedAt' },
           },
         },
         {
           $project: {
+            _id: 1,
             learnerCount: { $size: '$learnerIds' },
+            completedLessons: 1,
             watchedSeconds: 1,
-            completedRecords: 1,
-            progressRecords: 1,
+            lastWatchedAt: 1,
           },
         },
-      ]),
-      CourseProgress.aggregate([
-        { $match: { courseId: { $in: courseIds.map((id) => String(id)) } } },
+        ]),
+        CourseProgress.aggregate([
+        { $match: { courseId: { $nin: [null, ''] } } },
         {
           $group: {
             _id: '$courseId',
             learnerIds: { $addToSet: '$userId' },
+            completedVideos: { $sum: { $ifNull: ['$completedCount', 0] } },
             averageProgress: { $avg: '$progressPercent' },
-            completedRecords: { $sum: { $cond: [{ $gte: ['$progressPercent', 100] }, 1, 0] } },
+            lastUpdatedAt: { $max: '$updatedAt' },
           },
         },
         {
           $project: {
+            _id: 1,
             learnerCount: { $size: '$learnerIds' },
-            averageProgress: { $round: [{ $ifNull: ['$averageProgress', 0] }, 2] },
-            completedRecords: 1,
+            completedVideos: 1,
+            averageProgress: 1,
+            lastUpdatedAt: 1,
           },
         },
-      ]),
-    ]);
-
+        ]),
+      ]);
+    }
     const lessonProgressByCourse = new Map(lessonProgressRows.map((row) => [String(row._id), row]));
     const courseProgressByCourse = new Map(courseProgressRows.map((row) => [String(row._id), row]));
 
     res.json(courses.map((course) => {
-      const id = String(course._id);
-      const lessonProgress = lessonProgressByCourse.get(id) || {};
-      const courseProgress = courseProgressByCourse.get(id) || {};
-      const totalStarted = Math.max(
-        Number(course.totalStarted || 0),
-        Number(lessonProgress.learnerCount || 0),
-        Number(courseProgress.learnerCount || 0)
-      );
-      const totalCompleted = Math.max(
-        Number(course.totalCompleted || 0),
-        Number(lessonProgress.completedRecords || 0),
-        Number(courseProgress.completedRecords || 0)
-      );
-      const completionRate = Number(course.completionRate || 0) || (totalStarted ? Math.round((totalCompleted / totalStarted) * 100) : 0);
+      const lessonProgress = lessonProgressByCourse.get(String(course._id)) || {};
+      const courseProgress = courseProgressByCourse.get(String(course._id)) || {};
       return {
         ...course,
-        totalStarted,
-        totalCompleted,
-        completionRate,
-        averageProgress: Number(course.averageProgress || 0) || Number(courseProgress.averageProgress || 0),
-        totalWatchMinutes: Number(course.totalWatchMinutes || 0) || Math.round(Number(lessonProgress.watchedSeconds || 0) / 60),
         videoCount: Array.isArray(course.videos) ? course.videos.length : 0,
+        totalStarted: Math.max(
+          Number(course.totalStarted || 0),
+          Number(lessonProgress.learnerCount || 0),
+          Number(courseProgress.learnerCount || 0)
+        ),
+        totalCompleted: Math.max(
+          Number(course.totalCompleted || 0),
+          Number(lessonProgress.completedLessons || 0),
+          Number(courseProgress.completedVideos || 0)
+        ),
+        averageProgress: Math.max(
+          Number(course.averageProgress || 0),
+          Number(courseProgress.averageProgress || 0)
+        ),
+        lastLearnerActivityAt: lessonProgress.lastWatchedAt || courseProgress.lastUpdatedAt || null,
       };
     }));
   } catch (error) {
@@ -3780,12 +4272,20 @@ app.patch('/api/admin/courses/:id', protectAdmin, async (req, res) => {
       return res.status(400).json({ error: 'Invalid course id' });
     }
 
-    const existingCourse = await Course.findById(req.params.id).select('completionOrder videos thumbnail thumbnailHorizontal thumbnailVertical thumbnailUrl thumbnailVerticalUrl');
+    const existingCourse = await Course.findById(req.params.id).select('title status completionOrder videos thumbnail thumbnailHorizontal thumbnailVertical thumbnailUrl thumbnailVerticalUrl');
     if (!existingCourse) {
       return res.status(404).json({ error: 'Course not found' });
     }
 
     const updates = {};
+    if (req.body.accessType !== undefined) {
+      if (!['free', 'premium'].includes(req.body.accessType)) return res.status(400).json({ error: 'Invalid course access type' });
+      updates.accessType = req.body.accessType;
+    }
+    if (req.body.publicPreviewEnabled !== undefined) {
+      if (typeof req.body.publicPreviewEnabled !== 'boolean') return res.status(400).json({ error: 'publicPreviewEnabled must be a boolean' });
+      updates.publicPreviewEnabled = req.body.publicPreviewEnabled;
+    }
     const stringFields = ['title', 'slug', 'description', 'thumbnailUrl', 'thumbnailVerticalUrl'];
 
     stringFields.forEach((field) => {
@@ -3870,6 +4370,11 @@ app.patch('/api/admin/courses/:id', protectAdmin, async (req, res) => {
       );
     }
 
+    assertPublishedVideoDurations(
+      Object.prototype.hasOwnProperty.call(updates, 'status') ? updates.status : existingCourse.status,
+      updates.videos || existingCourse.videos
+    );
+
     const course = await Course.findById(req.params.id);
     if (!course) return res.status(404).json({ error: 'Course not found' });
     Object.assign(course, updates);
@@ -3886,9 +4391,15 @@ app.patch('/api/admin/courses/:id', protectAdmin, async (req, res) => {
     }
 
     await clearPublicCourseCaches();
+    const notificationBroadcast = await broadcastCourseChange(
+      course,
+      existingCourse.status === 'published' ? 'update' : 'new',
+      req.admin?.sub || req.admin?.email || 'admin'
+    );
     res.json({
       ...course.toObject(),
       videoCount: course.videos?.length || 0,
+      notificationBroadcast,
     });
   } catch (error) {
     if (error.code === 11000) {
@@ -4144,7 +4655,7 @@ if (SERVE_FRONTEND) {
   });
 }
 
-const HOST = process.env.HOST || '127.0.0.1';
+const HOST = process.env.HOST || (isProduction ? '127.0.0.1' : '0.0.0.0');
 
 app.listen(PORT, HOST, () => {
   console.log(`Skillomate API listening on http://${HOST}:${PORT}`);

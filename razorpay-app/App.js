@@ -2,6 +2,7 @@ import { plainCourseDescription } from "./services/courseDescription";
 import { chatKey, readChat, updateChat } from "./courseAiCache";
 import { requestTutor } from "./services/aiClient";
 import { createNativeSession } from "./services/nativeSession";
+import { mobileSessionMetadata } from "./services/mobileSessionMetadata";
 
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
@@ -895,7 +896,7 @@ async function postApiJson(paths, body) {
     const res = await fetch(`${API_BASE}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, ...mobileSessionMetadata() }),
     });
     const data = await readJsonResponse(res);
     last = { res, data };
@@ -3524,9 +3525,45 @@ function ReelsScreen({ courseId, initialIndex, initialTime, onBack, user, onVide
   const hasSeparateNotes = !!activeNotes && activeNotes !== activeDescription;
 
   useEffect(() => {
-    ScreenCapture.preventScreenCaptureAsync(PROTECTED_VIDEO_CAPTURE_KEY).catch(() => {});
+    let active = true;
+    let fetching = false;
+    let operations = Promise.resolve();
+    const applyPolicy = (allowed) => {
+      operations = operations.catch(() => {}).then(() => {
+        if (!active) return;
+        return allowed
+          ? ScreenCapture.allowScreenCaptureAsync(PROTECTED_VIDEO_CAPTURE_KEY)
+          : ScreenCapture.preventScreenCaptureAsync(PROTECTED_VIDEO_CAPTURE_KEY);
+      }).catch(() => {});
+    };
+    const refreshPolicy = async () => {
+      if (fetching) return;
+      fetching = true;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      try {
+        const response = await fetch(`${API_BASE}/api/screen-capture-policy`, { signal: controller.signal, cache: 'no-store' });
+        if (!response.ok) throw new Error('Policy unavailable');
+        const policy = await response.json();
+        applyPolicy(policy.screenCaptureAllowed === true);
+      } catch {
+        applyPolicy(false);
+      } finally {
+        clearTimeout(timeout);
+        fetching = false;
+      }
+    };
+    applyPolicy(false);
+    refreshPolicy();
+    const timer = setInterval(refreshPolicy, 30000);
+    const subscription = AppState.addEventListener('change', state => {
+      if (state === 'active') refreshPolicy();
+    });
     return () => {
-      ScreenCapture.allowScreenCaptureAsync(PROTECTED_VIDEO_CAPTURE_KEY).catch(() => {});
+      active = false;
+      clearInterval(timer);
+      subscription.remove();
+      operations.catch(() => {}).then(() => ScreenCapture.allowScreenCaptureAsync(PROTECTED_VIDEO_CAPTURE_KEY)).catch(() => {});
     };
   }, []);
 
@@ -7543,6 +7580,29 @@ export default function App() {
     }).catch(() => {}).finally(() => setIsRestoring(false));
     AsyncStorage.getItem(AI_AVATAR_STORAGE_KEY).then(v => { if (v) setAiRobotId(v); }).catch(() => {});
   }, [nativeSession, refreshUser]);
+
+  useEffect(() => {
+    if (!user?._id || !user?.sessionId) return undefined;
+    let disposed = false;
+    const recordMobileSession = () => {
+      if (disposed || AppState.currentState === "background") return;
+      nativeSession.requestJson("/api/sessions/ping", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(mobileSessionMetadata()),
+      }).catch(() => {});
+    };
+    recordMobileSession();
+    const timer = setInterval(recordMobileSession, 60000);
+    const subscription = AppState.addEventListener("change", state => {
+      if (state === "active") recordMobileSession();
+    });
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      subscription.remove();
+    };
+  }, [nativeSession, user?._id, user?.sessionId]);
 
   // Check independently of WebSocket support so a replaced login stops playback.
   useEffect(() => {

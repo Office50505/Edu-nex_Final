@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { page as indexPage } from "../generated-pages/index.html.js";
 import { runLegacyPage } from "../legacyRuntime.js";
 import { usePageStyle } from "../hooks/usePageStyle.js";
@@ -6,6 +6,7 @@ import { useEduNexRuntimeReady } from "../hooks/useEduNexRuntimeReady.js";
 import { route } from "../lib/routes.js";
 import { courseEntryHref } from "../lib/courseNavigation.js";
 import { EnxIcon } from "../components/EnxIcon.jsx";
+import { PlayerIcon } from "../components/media/PlayerIcon.jsx";
 
 const FALLBACK_COURSES = [
   ["fallback-video-editing", "Video Editing Mastery", "Video Editing", 22, "4.8", 12500, 499],
@@ -29,6 +30,8 @@ const FALLBACK_COURSES = [
 }));
 
 const HERO_CAROUSEL_ITEM_LIMIT = 7;
+const HOME_HERO_VIDEO_SRC = "/assets/offer-video/land%20page.mp4";
+const HOME_HERO_VIDEO_POSTER = "/assets/home-hero-video-poster.jpg";
 
 function courseId(course) {
   return String(course?._id || course?.id || "");
@@ -275,31 +278,60 @@ function pathItem(courses) {
   return { type: "path", category: best[0], courses: best[1], course: best[1][0] };
 }
 
-function lessonItems(courses) {
-  return courses.flatMap((course) => {
-    const videos = Array.isArray(course?.videos) ? course.videos : [];
-    return videos.map((video, lessonIndex) => ({
-      type: "lesson",
-      course,
-      video,
-      lessonIndex,
-    }));
-  });
+function lessonItem(course, video, lessonIndex) {
+  return {
+    type: "lesson",
+    course,
+    video,
+    lessonIndex,
+  };
+}
+
+export function interleavedLessonItems(courses) {
+  const courseLessons = courses
+    .map((course) => ({ course, videos: Array.isArray(course?.videos) ? course.videos : [] }))
+    .filter((item) => item.videos.length);
+  const items = [];
+  const longestCourse = courseLessons.reduce((longest, item) => Math.max(longest, item.videos.length), 0);
+
+  for (let lessonIndex = 0; lessonIndex < longestCourse; lessonIndex += 1) {
+    courseLessons.forEach(({ course, videos }) => {
+      if (videos[lessonIndex]) items.push(lessonItem(course, videos[lessonIndex], lessonIndex));
+    });
+  }
+  return items;
+}
+
+export function courseLectureRows(courses, rowSize = 4) {
+  const safeRowSize = Math.max(1, Number(rowSize) || 4);
+  const courseChunks = courses
+    .map((course) => {
+      const videos = Array.isArray(course?.videos) ? course.videos : [];
+      const chunks = [];
+      for (let offset = 0; offset < videos.length; offset += safeRowSize) {
+        chunks.push(videos.slice(offset, offset + safeRowSize).map((video, index) => (
+          lessonItem(course, video, offset + index)
+        )));
+      }
+      return { course, chunks };
+    })
+    .filter((item) => item.chunks.length);
+  const rows = [];
+  const longestCourse = courseChunks.reduce((longest, item) => Math.max(longest, item.chunks.length), 0);
+
+  for (let chunkIndex = 0; chunkIndex < longestCourse; chunkIndex += 1) {
+    courseChunks.forEach(({ course, chunks }) => {
+      if (chunks[chunkIndex]) rows.push({ course, items: chunks[chunkIndex] });
+    });
+  }
+  return rows;
 }
 
 function itemsForTab(tab, courses) {
   const enrolled = enrolledItems(courses);
-  const lessons = lessonItems(courses);
+  const lessons = interleavedLessonItems(courses);
   if (tab === "my-courses") {
-    const enrolledLessons = enrolled.flatMap((item) => {
-      const videos = Array.isArray(item.course?.videos) ? item.course.videos : [];
-      return videos.map((video, lessonIndex) => ({
-        type: "lesson",
-        course: item.course,
-        video,
-        lessonIndex,
-      }));
-    });
+    const enrolledLessons = interleavedLessonItems(enrolled.map((item) => item.course));
     return enrolledLessons.length
       ? enrolledLessons.slice(0, HERO_CAROUSEL_ITEM_LIMIT)
       : enrolled.slice(0, HERO_CAROUSEL_ITEM_LIMIT).map((item) => ({ type: "enrolled", course: item.course, progress: item.progress }));
@@ -337,10 +369,22 @@ function repeatedItems(items, minimum = HERO_CAROUSEL_ITEM_LIMIT) {
     uniqueItems.push(item);
   });
   if (!uniqueItems.length) return { baseCount: 0, rows: [] };
+  if (uniqueItems.length < minimum) {
+    return {
+      baseCount: uniqueItems.length,
+      looped: false,
+      rows: uniqueItems.map((item, index) => ({
+        ...item,
+        loopIndex: index,
+        loopSourceIndex: index,
+      })),
+    };
+  }
   const baseCount = Math.max(minimum, uniqueItems.length);
   const base = Array.from({ length: baseCount }, (_, index) => uniqueItems[index % uniqueItems.length]);
   return {
     baseCount,
+    looped: true,
     rows: Array.from({ length: baseCount * 3 }, (_, index) => ({
       ...base[index % baseCount],
       loopIndex: index,
@@ -366,6 +410,95 @@ const MATERIAL_ICON_NAMES = {
 
 function MaterialIcon({ children, className = "" }) {
   return <EnxIcon name={MATERIAL_ICON_NAMES[children] || "sparkles"} className={className} />;
+}
+
+function HomeHeroVideo() {
+  const videoRef = useRef(null);
+  const userMutedRef = useRef(false);
+  const [muted, setMuted] = useState(true);
+  const [playing, setPlaying] = useState(false);
+
+  const start = useCallback(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    video.autoplay = true;
+    void video.play().then(() => setPlaying(true)).catch(() => setPlaying(false));
+  }, []);
+
+  const unmuteAndPlay = useCallback((options = {}) => {
+    const video = videoRef.current;
+    if (!video) return;
+    if (userMutedRef.current && !options.force) {
+      start();
+      return;
+    }
+    if (!video.muted) {
+      start();
+      return;
+    }
+    video.muted = false;
+    userMutedRef.current = false;
+    setMuted(false);
+    start();
+  }, [start]);
+
+  const toggleMute = useCallback((event) => {
+    event.stopPropagation();
+    const video = videoRef.current;
+    if (!video) return;
+    const nextMuted = !video.muted;
+    video.muted = nextMuted;
+    userMutedRef.current = nextMuted;
+    setMuted(nextMuted);
+    start();
+  }, [start]);
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return undefined;
+    const onPlaying = () => setPlaying(true);
+    const onPause = () => setPlaying(false);
+    const onVolumeChange = () => setMuted(video.muted);
+    video.addEventListener("playing", onPlaying);
+    video.addEventListener("pause", onPause);
+    video.addEventListener("volumechange", onVolumeChange);
+    start();
+    return () => {
+      video.removeEventListener("playing", onPlaying);
+      video.removeEventListener("pause", onPause);
+      video.removeEventListener("volumechange", onVolumeChange);
+    };
+  }, [start]);
+
+  useEffect(() => {
+    const onPageClick = () => unmuteAndPlay();
+    document.addEventListener("click", onPageClick);
+    return () => document.removeEventListener("click", onPageClick);
+  }, [unmuteAndPlay]);
+
+  return (
+    <div className="home-hero-video-shell" aria-label="Skillomate course preview" onClick={unmuteAndPlay} role="button" tabIndex={0} onKeyDown={(event) => {
+      if (event.key !== "Enter" && event.key !== " ") return;
+      event.preventDefault();
+      unmuteAndPlay();
+    }}>
+      <video
+        ref={videoRef}
+        className="home-hero-video"
+        src={HOME_HERO_VIDEO_SRC}
+        poster={HOME_HERO_VIDEO_POSTER}
+        playsInline
+        muted
+        autoPlay
+        loop
+        preload="metadata"
+      />
+      {!playing ? <button className="home-hero-play-button" type="button" onClick={(event) => { event.stopPropagation(); start(); }} aria-label="Play preview">▶</button> : null}
+      <button className={`home-hero-mute-button${muted ? "" : " is-unmuted"}`} type="button" aria-label={muted ? "Unmute preview" : "Mute preview"} onClick={toggleMute}>
+        <PlayerIcon name={muted ? "mute" : "volume"} />
+      </button>
+    </div>
+  );
 }
 
 function preventNativeDrag(event) {
@@ -408,17 +541,6 @@ export function activeProgressLessons(courses, ownerId) {
     .slice(0, 4);
 }
 
-function watchedLectureItems(course) {
-  const videos = Array.isArray(course?.videos) ? course.videos : [];
-  return videos.map((video, index) => ({
-    course,
-    video,
-    lessonIndex: index,
-    title: video?.title || `Lesson ${index + 1}`,
-    duration: video?.duration ? formatDuration(video.duration) : "Lecture",
-  }));
-}
-
 function handleCurriculumImageError(event, course, fallback = "/assets/avatars/female1-v1.webp") {
   const image = event.currentTarget;
   const next = courseFallbackImage(course, fallback);
@@ -431,13 +553,16 @@ function handleCurriculumImageError(event, course, fallback = "/assets/avatars/f
 }
 
 export function CurriculumShowcase({ courses, status, authUserId, hasAccess, accessResolved = true }) {
-  const course = courses.find((item) => !item.isFallback) || courses[0] || null;
+  const publishedCourses = courses.filter((item) => !item.isFallback);
+  const curriculumCourses = publishedCourses.length ? publishedCourses : courses;
+  const course = curriculumCourses[0] || null;
   const continueLessons = activeProgressLessons(courses, authUserId);
-  const watchedItems = watchedLectureItems(course);
+  const lectureRows = courseLectureRows(curriculumCourses);
+  const lectureCount = lectureRows.reduce((total, row) => total + row.items.length, 0);
   const courseHref = course ? courseEntryHref(course, { hasAccess }) : route("courses.html");
   const courseTitle = course?.title || "AI Influencer Course";
   const courseImage = courseFallbackImage(course);
-  const totalLessons = Math.max(lessonCount(course), 34);
+  const totalLessons = lessonCount(course);
   const courseCategory = course ? categoryName(course) : "AI Basics";
   return (
     <section className="curriculum-home" aria-labelledby="curriculumHomeTitle">
@@ -447,11 +572,10 @@ export function CurriculumShowcase({ courses, status, authUserId, hasAccess, acc
           <div className="curriculum-overview-copy">
             <span>{courseCategory}</span>
             <h2 id="curriculumHomeTitle">{courseTitle}</h2>
-            <p>A single guided workspace for lessons, modules, projects, and certification.</p>
+            <p>A single guided workspace for lessons, projects, and certification.</p>
           </div>
           <div className="curriculum-overview-stats" aria-label="Course summary">
             <span><strong>{totalLessons}</strong><small>video lessons</small></span>
-            <span><strong>7</strong><small>modules</small></span>
           </div>
           <a href={courseHref}>Open Course <MaterialIcon>arrow_forward</MaterialIcon></a>
         </div>
@@ -503,24 +627,42 @@ export function CurriculumShowcase({ courses, status, authUserId, hasAccess, acc
         <div className="curriculum-section-head" id="popular-lessons">
           <div>
             <h2>Lectures</h2>
-            <p>{course?.title ? `All ${watchedItems.length} lectures from ${course.title}, in order.` : "All lectures from your uploaded course, in order."}</p>
+            <p>{lectureCount
+              ? `${lectureCount} lectures across ${curriculumCourses.length} course${curriculumCourses.length === 1 ? "" : "s"}, grouped in course order.`
+              : "All lectures from your uploaded courses, grouped in course order."}</p>
           </div>
-          {sectionAction("View All Lessons", courseHref)}
+          {sectionAction("View All Lessons", curriculumCourses.length === 1 ? courseHref : route("courses.html"))}
         </div>
-        <div className="watched-grid">
-          {watchedItems.length ? watchedItems.map((item) => {
-            const href = courseEntryHref(item.course, { hasAccess, lessonIndex: item.lessonIndex });
-            return (
-            <button className="watched-card" type="button" key={item.video?._id || `${item.title}-${item.lessonIndex}`} onClick={() => { window.location.href = href; }}>
-              <div className="watched-media">
-                <img src={lessonImage(item.course, item.video)} alt="" loading="lazy" decoding="async" onError={(event) => handleCurriculumImageError(event, item.course)} />
-                <span>{item.duration}</span>
+        <div className="watched-course-rows">
+          {lectureRows.length ? lectureRows.map((row) => {
+            const firstLecture = row.items[0].lessonIndex + 1;
+            const lastLecture = row.items.at(-1).lessonIndex + 1;
+            return <section className="watched-course-row" key={`${courseId(row.course)}-${firstLecture}`} aria-label={`${row.course.title || "Course"} lectures ${firstLecture} to ${lastLecture}`}>
+              <div className="watched-row-heading">
+                <strong>{row.course.title || "Skillomate course"}</strong>
+                <small>Lectures {firstLecture}–{lastLecture}</small>
               </div>
-              <strong>{item.title}</strong>
-              <small>Lecture {item.lessonIndex + 1} of {lessonCount(item.course)}</small>
-              <em><MaterialIcon>play_circle</MaterialIcon>Open lecture</em>
-            </button>
-            );
+              <div className="watched-grid">
+                {row.items.map((item) => {
+                  const title = item.video?.title || `Lesson ${item.lessonIndex + 1}`;
+                  const duration = item.video?.duration ? formatDuration(item.video.duration) : "Lecture";
+                  const href = courseEntryHref(item.course, { hasAccess, lessonIndex: item.lessonIndex });
+                  return (
+                    <button className="watched-card" type="button" key={item.video?._id || `${courseId(item.course)}-${item.lessonIndex}`} onClick={() => { window.location.href = href; }}>
+                      <div className="watched-media">
+                        <img src={lessonImage(item.course, item.video)} alt="" loading="lazy" decoding="async" onError={(event) => handleCurriculumImageError(event, item.course)} />
+                        <span>{duration}</span>
+                      </div>
+                      <strong>{title}</strong>
+                      <span className="watched-card-meta">
+                        <small>Lecture {item.lessonIndex + 1} of {lessonCount(item.course)}</small>
+                        <em><MaterialIcon>play_circle</MaterialIcon>Open lecture</em>
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>;
           }) : (
             <div className="watched-empty">
               <strong>No lectures published yet</strong>
@@ -940,8 +1082,8 @@ export function HomePage() {
       setActiveIndex(HERO_CAROUSEL_ITEM_LIMIT);
       return;
     }
-    setActiveIndex(loop.baseCount);
-  }, [activeTab, loop.baseCount]);
+    setActiveIndex(loop.looped ? loop.baseCount : 0);
+  }, [activeTab, loop.baseCount, loop.looped]);
 
   const setUserScrolling = () => {
     const viewport = viewportRef.current;
@@ -1354,17 +1496,64 @@ export function HomePage() {
     window.location.href = value ? searchHref(value) : route("courses.html");
   };
 
+  const handleExploreCourses = (event) => {
+    event.stopPropagation();
+  };
+
   const searchSuggestions = uniqueLabels(courses.filter((course) => !course.isFallback).map((course) => course.title)).slice(0, 6);
   const activeRows = loop.rows.length ? loop.rows : Array.from({ length: 21 }, (_, index) => ({ loopIndex: index, placeholder: true }));
 
   return (
     <div className="react-page-root" data-page="index.html">
+      <style>{`
+        @media (max-width: 900px) {
+          .react-page-root[data-page="index.html"] .learning-hero {
+            display: flex !important;
+            flex-direction: column !important;
+            padding-top: 34px !important;
+            overflow: hidden !important;
+          }
+          .react-page-root[data-page="index.html"] .learning-hero-copy { order: 1 !important; margin-top: 0 !important; }
+          .react-page-root[data-page="index.html"] .home-hero-video-shell { order: 2 !important; flex: 0 0 auto !important; }
+          .react-page-root[data-page="index.html"] .learning-hero-actions { order: 3 !important; }
+          .react-page-root[data-page="index.html"] .hero-carousel-shell { order: 4 !important; margin-top: 20px !important; }
+        }
+        @media (max-width: 700px) {
+          .react-page-root[data-page="index.html"] .learning-hero { padding-top: 28px !important; }
+          .react-page-root[data-page="index.html"] .learning-hero-copy { margin-top: 0 !important; padding-inline: 18px !important; }
+          .react-page-root[data-page="index.html"] .learning-hero-label { margin-bottom: 14px !important; white-space: normal !important; }
+          .react-page-root[data-page="index.html"] .learning-hero h1 { font-size: clamp(32px, 10vw, 44px) !important; line-height: 1.08 !important; }
+          .react-page-root[data-page="index.html"] .learning-hero h1 span { white-space: normal !important; }
+          .react-page-root[data-page="index.html"] .learning-hero-copy > p { max-width: 360px !important; margin-top: 16px !important; font-size: 15px !important; line-height: 1.55 !important; }
+          .react-page-root[data-page="index.html"] .learning-hero-actions {
+            display: grid !important;
+            grid-template-columns: 1fr !important;
+            width: min(100%, 390px) !important;
+            margin: 18px auto 0 !important;
+            padding-inline: 18px !important;
+          }
+          .react-page-root[data-page="index.html"] .home-hero-video-shell {
+            width: calc(100% - 32px) !important;
+            margin: 22px auto 0 !important;
+            border-radius: 18px !important;
+            aspect-ratio: 16 / 9 !important;
+          }
+          .react-page-root[data-page="index.html"] .hero-carousel-shell { width: 100% !important; margin: 24px 0 0 !important; padding: 0 !important; }
+          .react-page-root[data-page="index.html"] .hero-trust-strip {
+            order: 5 !important;
+            margin-top: 16px !important;
+          }
+          .react-page-root[data-page="index.html"] .hero-search-block {
+            order: 6 !important;
+          }
+        }
+      `}</style>
       <div className="page-grid"></div>
       <main className="relative pt-16">
         <section className="learning-hero" aria-labelledby="learningHeroTitle">
           <div className="learning-hero-copy">
             <div className="learning-hero-label">LEARN WITH AI. EARN WITH AI.</div>
-            <h1 id="learningHeroTitle">
+            <h1 id="learningHeroTitle" aria-label="Build skills that turn into opportunities.">
               <span>Build skills that turn</span>
               <span>into opportunities.</span>
             </h1>
@@ -1372,12 +1561,14 @@ export function HomePage() {
           </div>
 
           <div className="learning-hero-actions">
-            <a href="courses.html" className="hero-cta-primary">
+            <a href="courses.html" className="hero-cta-primary" onClick={handleExploreCourses}>
               Explore Courses
               <MaterialIcon className="text-[19px]">arrow_forward</MaterialIcon>
             </a>
-            {!hasAccess && accessResolved ? <a href="payment.html?plan=trial" className="hero-cta-secondary">Try 24 Hours for ₹1</a> : null}
+            {!hasAccess && accessResolved ? <a href="payment.html?plan=trial" className="hero-cta-secondary" onClick={(event) => event.stopPropagation()}>Try 24 Hours for ₹1</a> : null}
           </div>
+
+          <HomeHeroVideo />
 
           <div className="hero-carousel-shell" id="homeHeroCarousel" aria-live="polite">
             <div
@@ -1408,7 +1599,12 @@ export function HomePage() {
                 event.stopPropagation();
               }}
             >
-              <div className={`hero-carousel-track${!currentItems.length ? " is-empty" : ""}`} id="homeHeroCarouselTrack" data-base-count={loop.baseCount || 7} data-looped="true">
+              <div
+                className={`hero-carousel-track${!currentItems.length ? " is-empty" : ""}${loop.looped ? "" : " is-static"}`}
+                id="homeHeroCarouselTrack"
+                data-base-count={loop.baseCount || 7}
+                data-looped={loop.looped ? "true" : "false"}
+              >
                 {activeRows.map((item, index) => item.placeholder ? (
                   <HeroPlaceholderCard index={index} isCenter={index === activeIndex} tab={activeTab} key={`placeholder-${index}`} />
                 ) : (

@@ -4,13 +4,31 @@ The main `/api/ai/chat` route uses the published course catalog and local text r
 
 ## Bundled course content
 
+`platform/skillomate-platform.txt` contains the editable Skillomate platform knowledge base for Nex AI:
+
+- account/login/profile behavior
+- course access, progress, certificates, wishlists, downloads
+- current web payment facts, recurring/app-store terms, refund/cancellation boundaries
+- support contact details and AI tutor behavior rules
+
+Keep this file limited to user-safe product knowledge. Do not put credentials, private environment values, internal-only admin procedures, learner personal data, or unverified marketing claims in platform knowledge.
+
 `ai-influencer/` contains copies of the existing extracted transcripts in `appcopyai/Ai/uploads/transcripts/`:
 
 - `notes.txt`: lesson notes and prompts.
 - `lessons.txt`: master lesson script.
 - `troubleshooting.txt`: common problems and fixes.
 
-These files are mapped only to the published course whose slug is exactly `ai-influencer`. Full document excerpts and lesson example prompts require the same active/trial subscription dates used by the content routes. All signed-in learners can still ask about course overviews or request general teaching examples. No subscription records are modified by this feature.
+`ai-filmmaking/` contains instructor-reviewed chatbot training material for the second course:
+
+- `training.txt`: lessons 1-8, tool guidance, prompt templates, and troubleshooting for the AI Filmmaking course.
+- `training-l9-15.txt`: continuation material for lessons 9-15 in the same AI Filmmaking course.
+
+`ai-product-photoshoot-ads/` contains the chatbot transcript for the third course:
+
+- `training.txt`: lessons 1-8, product sheet workflows, product/photo/video prompts, UGC guidance, limitations, ethical ad rules, and troubleshooting for AI Product Photoshoot & Ads.
+
+These files are mapped only to explicitly configured published course slugs/aliases, currently `ai-influencer-course`/`ai-influencer`, `ai-filmmaking-course`/`ai-filmmaking`/`ai_filmmaking`, and `ai-product-photoshoot-ads-course`/`ai-product-photoshoot-ads`/`ai-product-photoshoot-and-ads`/`ai-product-photoshoot`/`ai-product-ads`/`ai_product_photoshoot_ads`. Full document excerpts and lesson example prompts require the same active/trial subscription dates used by the content routes. All signed-in learners can still ask about course overviews or request general teaching examples. No subscription records are modified by this feature.
 
 References point to the course page and identify the source document/section. They are not video timestamps or verified transcript-to-video mappings. Model citations identify supplied excerpts, but still need correctness evaluation.
 
@@ -32,6 +50,7 @@ Edit the corresponding text files after instructor review and restart the backen
 
 - `npm run test:ai`: offline history, retrieval, and subscription-boundary regression tests.
 - `npm run eval:ai`: four live requests against the configured provider, using a fixture course and subscription in an isolated harness. This incurs provider usage, sends the included course excerpts to the provider, and does not access or modify learner accounts. Review the printed Hinglish and quiz answers manually; automated checks cannot establish overall teaching quality.
+- `npm run eval:platform-ai`: live platform-knowledge evaluation for pricing, account setup, failed access, refund, certificates, support, and out-of-scope behavior. This incurs provider usage for non-deterministic answers and does not access or modify learner accounts.
 - `node scripts/eval-tutor.cjs --video-context`: two live fixture requests checking selected-video summaries in English and Roman Hinglish.
 
 Use the popup on `/` or the standalone `/ai-tutor` page. Refresh after frontend changes. Try a specific question, then “explain that simply,” “give an example,” and “quiz me.” Both chats retain six exchanges in page memory; refresh/New chat clears history. This is not durable cross-device memory.

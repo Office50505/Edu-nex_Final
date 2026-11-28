@@ -33,6 +33,21 @@ const SIGNUP_TOKEN_SECRET = envSecret('JWT_SIGNUP_SECRET', 'edunex-development-s
 const realOtp = (process.env.OTP_PROVIDER || process.env.OTP_DELIVERY_PROVIDER || (isProduction ? 'msg91' : 'demo')).toLowerCase() === 'msg91';
 const AUTO_VERIFY_OTP = !isProduction && !realOtp && process.env.AUTO_VERIFY_OTP === 'true';
 
+async function reconcilePaidOnboarding(userId) {
+  const standardAutoPayEnabled = String(process.env.PHONEPE_AUTOPAY_ENABLED || '').trim().toLowerCase() === 'true';
+  const [standardPhonePeBilling, legacyPhonePeOrder] = await Promise.all([
+    standardAutoPayEnabled ? require('../models/PhonePeAutoPayBilling').exists({ _id: userId }) : null,
+    require('../models/Order').exists({ user: userId, gateway: 'phonepe', orderType: 'one_time_access' }),
+  ]);
+  if (standardPhonePeBilling) {
+    return require('../controllers/phonePeStandardAutoPayController').reconcileForUser(userId);
+  }
+  if (legacyPhonePeOrder) {
+    return require('../controllers/paymentController').reconcilePhonePeForUser(userId);
+  }
+  return require('../controllers/razorpayController').reconcileForUser(userId);
+}
+
 const authRateBuckets = new Map();
 const authRateConfig = {
   loginByPhone: isProduction
@@ -138,6 +153,10 @@ function resetRateLimit(key) {
   authRateBuckets.delete(key);
 }
 
+function isMarketingOnboardingOtp(req) {
+  return String(req.body?.checkoutFlow || req.body?.flow || '').trim().toLowerCase() === 'marketing-onboarding';
+}
+
 function createTokens(userId, sessionId, options = {}) {
   const remember = options.remember === true;
   const accessToken = jwt.sign(
@@ -173,7 +192,18 @@ function compactSessionText(value, max = 300) {
 }
 
 function requestPlatform(req) {
-  return normalizePlatform(req.body.platform || req.headers['x-platform']);
+  return normalizePlatform(req.body?.platform || req.headers['x-platform']);
+}
+
+function requestSessionMetadata(req) {
+  return {
+    platform: requestPlatform(req),
+    deviceName: compactSessionText(req.body?.deviceName || req.headers['x-device-name'], 120),
+    deviceModel: compactSessionText(req.body?.deviceModel || req.headers['x-device-model'], 120),
+    osVersion: compactSessionText(req.body?.osVersion || req.headers['x-os-version'], 80),
+    appVersion: compactSessionText(req.body?.appVersion || req.headers['x-app-version'], 80),
+    appBuild: compactSessionText(req.body?.appBuild || req.headers['x-app-build'], 80),
+  };
 }
 
 async function persistSession({ userId, sessionId, refreshToken, req, deviceToken }) {
@@ -183,8 +213,7 @@ async function persistSession({ userId, sessionId, refreshToken, req, deviceToke
     {
       $set: {
         user: userId,
-        platform: requestPlatform(req),
-        deviceName: compactSessionText(req.body.deviceName || req.headers['x-device-name'], 120),
+        ...requestSessionMetadata(req),
         deviceToken: deviceToken || null,
         refreshTokenHash: hashToken(refreshToken),
         ipAddress: getClientIp(req),
@@ -220,13 +249,14 @@ function toAuthUser(user) {
     age: user.age,
     isOnTrial: user.isOnTrial,
     subscriptionStatus: user.subscriptionStatus,
+    subscriptionExpiry: user.subscriptionExpiry || null,
   };
 }
 
 function sanitizeProfileAvatar(value) {
   const avatar = String(value || '').trim();
   if (!avatar) return null;
-  const allowed = /^(?:assets\/(?:male[1-6]|female[1-6]|_stylized_3D_character_illustration,_semi-realistic_20260604\d{4}(?: \(\d\))?)\.jpeg|assets\/avatars\/(?:male[1-6]|female[1-6])-v1\.webp)$/;
+  const allowed = /^(?:assets\/(?:male[1-6]|female[1-6]|_stylized_3D_character_illustration,_semi-realistic_20260604\d{4}(?: \(\d\))?)\.jpeg|assets\/avatars\/(?:(?:male[1-6]|female[1-6])-v1\.webp|a(?:1[0-5]|[1-9])\.jpeg))$/;
   return allowed.test(avatar) ? avatar : undefined;
 }
 
@@ -402,7 +432,7 @@ async function signup(req, res) {
       const Onboarding = require('../models/OnboardingSession');
       onboarding = await Onboarding.findOne({ _id: decodedSignup.onboardingId, mobileNumber: normalizedMobile, completedAt: null });
       if (!onboarding) return res.status(401).json({ error: 'Signup session is no longer available' });
-      onboardingSubscription = await require('../controllers/razorpayController').reconcileForUser(onboarding._id);
+      onboardingSubscription = await reconcilePaidOnboarding(onboarding._id);
       if (!require('../services/subscriptionAccess').resolveSubscriptionAccess(onboardingSubscription, {}).active) {
         return res.status(409).json({ error: 'Payment has not been confirmed. Return to checkout to check its status.' });
       }
@@ -411,7 +441,9 @@ async function signup(req, res) {
     if (!onboarding) {
       // A normal OTP signup must claim the same reserved identity, not orphan an ad payment.
       onboarding = await require('../models/OnboardingSession').findOne({ mobileNumber: normalizedMobile, completedAt: null });
-      if (onboarding) onboardingSubscription = await require('../controllers/razorpayController').reconcileForUser(onboarding._id);
+      if (onboarding) {
+        onboardingSubscription = await reconcilePaidOnboarding(onboarding._id);
+      }
     }
     const existingMobileUser = await User.findOne({ mobileNumber: normalizedMobile });
     if (existingMobileUser) {
@@ -469,6 +501,64 @@ async function signup(req, res) {
   }
 }
 
+async function completePaidOnboarding(req, onboarding, onboardingSubscription) {
+  const profile = onboarding?.pendingProfile;
+  const mobileNumber = normalizeMobileNumber(onboarding?.mobileNumber);
+  if (!profile?.fullName || !profile?.passwordHash || !mobileNumber) {
+    const error = new Error('Your account details are incomplete. Please restart checkout.');
+    error.status = 409;
+    throw error;
+  }
+  if (!Number.isInteger(profile.age) || profile.age < 13 || profile.age > 80) {
+    const error = new Error('Your saved age is invalid. Please restart checkout.');
+    error.status = 409;
+    throw error;
+  }
+  if (await User.exists({ mobileNumber })) {
+    const error = new Error('This mobile number is already registered. Please sign in.');
+    error.status = 409;
+    throw error;
+  }
+
+  const sessionId = crypto.randomUUID();
+  const user = await User.create({
+    _id: onboarding._id,
+    subscriptionId: onboardingSubscription._id,
+    subscriptionStatus: onboardingSubscription.status === 'pending' ? 'none' : onboardingSubscription.status,
+    subscriptionExpiry: onboardingSubscription.currentPeriodEnd || onboardingSubscription.trialExpiresAt || null,
+    isOnTrial: onboardingSubscription.status === 'trial',
+    fullName: profile.fullName.trim(),
+    email: null,
+    passwordHash: profile.passwordHash,
+    mobileNumber,
+    avatar: profile.avatar || 'assets/avatars/male1-v1.webp',
+    gender: profile.gender || 'other',
+    age: profile.age,
+    activeSessionId: sessionId,
+    activeSessions: [sessionId],
+    isMobileVerified: true,
+  });
+  const tokens = createTokens(user._id, sessionId, { remember: true });
+  await persistSession({
+    userId: user._id,
+    sessionId,
+    refreshToken: tokens.refreshToken,
+    req,
+    deviceToken: req.body.deviceToken,
+  });
+  await require('../models/OnboardingSession').updateOne({ _id: onboarding._id, completedAt: null }, {
+    $set: { completedAt: new Date() },
+    $unset: { tokenHash: 1, handoffHash: 1, handoffExpiresAt: 1, pendingProfile: 1 },
+  });
+  return {
+    ...tokens,
+    _id: user._id,
+    sessionId,
+    user: toAuthUser(user),
+    wishlist: [],
+  };
+}
+
 router.post('/signup', signup);
 router.post('/register', signup);
 
@@ -484,18 +574,21 @@ async function verifyMobileOtp(req, res) {
     const clientIp = getClientIp(req);
     const phoneOtpKey = getRateLimitKey('otp:phone', normalizedMobile);
     const ipOtpKey = getRateLimitKey('otp:ip', clientIp);
+    const skipOtpRateLimit = isMarketingOnboardingOtp(req);
 
     if (!normalizedMobile || (!mobileOtp && !AUTO_VERIFY_OTP)) {
       return res.status(400).json({ error: 'Mobile number and OTP are required' });
     }
 
-    const phoneBlockedSeconds = isRateLimited(phoneOtpKey);
-    const ipBlockedSeconds = isRateLimited(ipOtpKey);
-    if (phoneBlockedSeconds) {
-      return res.status(429).json({ error: `Too many OTP verification attempts for this phone. Try again in ${phoneBlockedSeconds} seconds.` });
-    }
-    if (ipBlockedSeconds) {
-      return res.status(429).json({ error: `Too many OTP verification attempts from this IP. Try again in ${ipBlockedSeconds} seconds.` });
+    if (!skipOtpRateLimit) {
+      const phoneBlockedSeconds = isRateLimited(phoneOtpKey);
+      const ipBlockedSeconds = isRateLimited(ipOtpKey);
+      if (phoneBlockedSeconds) {
+        return res.status(429).json({ error: `Too many OTP verification attempts for this phone. Try again in ${phoneBlockedSeconds} seconds.` });
+      }
+      if (ipBlockedSeconds) {
+        return res.status(429).json({ error: `Too many OTP verification attempts from this IP. Try again in ${ipBlockedSeconds} seconds.` });
+      }
     }
 
     const existingUser = await User.findOne({ mobileNumber: normalizedMobile });
@@ -506,8 +599,10 @@ async function verifyMobileOtp(req, res) {
     if (!AUTO_VERIFY_OTP) {
       const otpResult = await verifyMobileOtpCode(normalizedMobile, mobileOtp);
       if (!otpResult.ok) {
-        recordRateLimitFailure(phoneOtpKey, authRateConfig.otpByPhone);
-        recordRateLimitFailure(ipOtpKey, authRateConfig.otpByIp);
+        if (!skipOtpRateLimit) {
+          recordRateLimitFailure(phoneOtpKey, authRateConfig.otpByPhone);
+          recordRateLimitFailure(ipOtpKey, authRateConfig.otpByIp);
+        }
         return res.status(400).json({ error: otpResult.error });
       }
     }
@@ -540,18 +635,21 @@ async function sendMobileOtpHandler(req, res) {
     const clientIp = getClientIp(req);
     const phoneOtpKey = getRateLimitKey('otp:phone', normalizedMobile);
     const ipOtpKey = getRateLimitKey('otp:ip', clientIp);
+    const skipOtpRateLimit = isMarketingOnboardingOtp(req);
 
     if (!normalizedMobile) {
       return res.status(400).json({ error: 'Mobile number is required' });
     }
 
-    const phoneBlockedSeconds = isRateLimited(phoneOtpKey);
-    const ipBlockedSeconds = isRateLimited(ipOtpKey);
-    if (phoneBlockedSeconds) {
-      return res.status(429).json({ error: `Too many OTP requests for this phone. Try again in ${phoneBlockedSeconds} seconds.` });
-    }
-    if (ipBlockedSeconds) {
-      return res.status(429).json({ error: `Too many OTP requests from this IP. Try again in ${ipBlockedSeconds} seconds.` });
+    if (!skipOtpRateLimit) {
+      const phoneBlockedSeconds = isRateLimited(phoneOtpKey);
+      const ipBlockedSeconds = isRateLimited(ipOtpKey);
+      if (phoneBlockedSeconds) {
+        return res.status(429).json({ error: `Too many OTP requests for this phone. Try again in ${phoneBlockedSeconds} seconds.` });
+      }
+      if (ipBlockedSeconds) {
+        return res.status(429).json({ error: `Too many OTP requests from this IP. Try again in ${ipBlockedSeconds} seconds.` });
+      }
     }
 
     const existingUser = await User.findOne({ mobileNumber: normalizedMobile });
@@ -559,12 +657,14 @@ async function sendMobileOtpHandler(req, res) {
       return res.status(409).json({ error: 'This mobile number is already registered', code: 'MOBILE_ALREADY_REGISTERED' });
     }
 
-    const attemptBlocked = recordRateLimitAttempt(phoneOtpKey, authRateConfig.otpByPhone) || recordRateLimitAttempt(ipOtpKey, authRateConfig.otpByIp);
-    if (attemptBlocked) {
-      return res.status(429).json({ error: 'Too many OTP requests. Please wait a while and try again.' });
+    if (!skipOtpRateLimit) {
+      const attemptBlocked = recordRateLimitAttempt(phoneOtpKey, authRateConfig.otpByPhone) || recordRateLimitAttempt(ipOtpKey, authRateConfig.otpByIp);
+      if (attemptBlocked) {
+        return res.status(429).json({ error: 'Too many OTP requests. Please wait a while and try again.' });
+      }
     }
 
-    const result = await (req.resendOtp ? resendMobileOtp : sendMobileOtp)(mobileNumber);
+    const result = await (req.resendOtp ? resendMobileOtp : sendMobileOtp)(mobileNumber, { bypassCooldown: skipOtpRateLimit });
     if (!result.ok) {
       return res.status(400).json({ error: result.error });
     }
@@ -1004,4 +1104,5 @@ router.post('/logout-all', protect, async (req, res) => {
   }
 });
 
+router.completePaidOnboarding = completePaidOnboarding;
 module.exports = router;

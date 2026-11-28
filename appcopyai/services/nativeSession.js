@@ -3,7 +3,7 @@ const accessToken = user => user?.accessToken || user?.token || '';
 const identity = user => user ? `${user._id}:${user.sessionId}` : '';
 export const sessionChanged = () => Object.assign(new Error('The signed-in account changed.'), { code: 'SESSION_CHANGED' });
 
-export function createNativeSession({ baseUrl, storage, onChange, onExpired = () => {}, fetcher = fetch, requestTimeoutMs = 30000, refreshTimeoutMs = 15000 }) {
+export function createNativeSession({ baseUrl, storage, onChange, onExpired = () => {}, onRefreshed = () => {}, fetcher = fetch, requestTimeoutMs = 30000, refreshTimeoutMs = 15000 }) {
   let current = null;
   let generation = 0;
   let refreshFlight = null;
@@ -32,13 +32,16 @@ export function createNativeSession({ baseUrl, storage, onChange, onExpired = ()
   }
   async function json(path, options, timeoutMs) {
     const controller = new AbortController();
+    const abort = () => controller.abort();
+    if (options.signal?.aborted) controller.abort();
+    options.signal?.addEventListener('abort', abort, { once: true });
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
       const response = await fetcher(`${baseUrl}${path}`, { ...options, signal: controller.signal });
       // Authentication failures are authoritative even when a proxy returns a non-JSON body.
       const data = response.status === 401 ? null : await response.json();
       return { response, data };
-    } finally { clearTimeout(timer); }
+    } finally { clearTimeout(timer); options.signal?.removeEventListener('abort', abort); }
   }
   async function refresh(version, rejectedToken) {
     assertCurrent(version);
@@ -64,6 +67,7 @@ export function createNativeSession({ baseUrl, storage, onChange, onExpired = ()
       try { await persistence; }
       catch { throw new Error('Your refreshed session could not be saved on this device. Please retry.'); }
       assertCurrent(version);
+      onRefreshed(current);
     })().finally(() => { if (refreshFlight === flight) refreshFlight = null; });
     refreshFlight = flight;
     return flight.promise;
@@ -83,7 +87,7 @@ export function createNativeSession({ baseUrl, storage, onChange, onExpired = ()
       assertCurrent(version);
       if (result.response.status === 401) return expire(version);
     }
-    if (!result.response.ok) throw Object.assign(new Error(result.data?.error || 'AI is unavailable. Please try again.'), { status: result.response.status });
+    if (!result.response.ok) throw Object.assign(new Error(result.data?.error || 'AI is unavailable. Please try again.'), { status: result.response.status, code: result.data?.code, outcome: result.data?.outcome });
     return result.data;
     } catch (error) {
       if (error.code !== 'SESSION_EXPIRED' && version !== generation) throw sessionChanged();

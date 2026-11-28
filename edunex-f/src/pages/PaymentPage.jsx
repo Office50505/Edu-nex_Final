@@ -29,6 +29,45 @@ function markLocalCourseAccess() {
   localStorage.setItem("edunexHasCourseAccess", JSON.stringify({ active: true, savedAt: Date.now() }));
 }
 
+function accessKind(data = {}) {
+  const active = data.accessGranted === true || data.hasActiveAccess === true;
+  if (!active) return "none";
+  const status = String(data.subscriptionStatus || data.status || data.subscriptionDocStatus || "").toLowerCase();
+  const trial = ["trial", "1rs trial"].includes(status);
+  if (trial && data.autoRenewEnabled !== true) return "trial-only";
+  return trial ? "trial-subscription" : "premium";
+}
+
+const MARKETING_ONBOARDING_TOKEN_KEY = "skillomateMarketingOnboardingToken";
+
+function isPaymentReturn(searchParams) {
+  return Boolean(searchParams.get("payment") || searchParams.get("status") || searchParams.get("merchantTransactionId"));
+}
+
+function readOnboardingToken() {
+  try {
+    return sessionStorage.getItem(MARKETING_ONBOARDING_TOKEN_KEY) || "";
+  } catch (_) {
+    return "";
+  }
+}
+
+function saveOnboardingToken(token) {
+  try {
+    sessionStorage.setItem(MARKETING_ONBOARDING_TOKEN_KEY, token);
+  } catch (_) {
+    // Session storage can be unavailable in strict browser contexts.
+  }
+}
+
+function clearOnboardingToken() {
+  try {
+    sessionStorage.removeItem(MARKETING_ONBOARDING_TOKEN_KEY);
+  } catch (_) {
+    // Session storage can be unavailable in strict browser contexts.
+  }
+}
+
 function CheckIcon() {
   return (
     <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="#C58B2A" strokeWidth="2.5" strokeLinecap="round" strokeLinejoin="round" style={{ verticalAlign: "middle", flexShrink: 0 }} aria-hidden="true">
@@ -42,6 +81,10 @@ export function PaymentPage() {
   const query = params();
   const courseId = query.get("courseId");
   const directApp = query.get("source") === "skillomate-direct";
+  const marketingOnboarding = query.get("flow") === "marketing-onboarding";
+  const returnedFromGateway = isPaymentReturn(query);
+  const requestedPlan = String(query.get("plan") || "").toLowerCase();
+  const explicitMonthly = ["monthly", "annual", "yearly"].includes(requestedPlan);
   const [trialEligible, setTrialEligible] = useState(false);
   const [checkoutState, setCheckoutState] = useState("loading");
   const [payMsg, setPayMsg] = useState({ text: "", type: "" });
@@ -49,10 +92,13 @@ export function PaymentPage() {
   const busyRef = useRef(false);
   const autoLaunchAttemptedRef = useRef(false);
   const [pricing, setPricing] = useState(null);
-  const trial = !["monthly", "annual", "yearly"].includes(query.get("plan")) && trialEligible;
+  const trial = !explicitMonthly && (marketingOnboarding || trialEligible);
   const paymentType = trial ? "trial" : "monthly";
   const [paymentCompleted, setPaymentCompleted] = useState(false);
+  const [existingAccessKind, setExistingAccessKind] = useState("premium");
   const [pending, setPending] = useState(false);
+  const [checkoutResumable, setCheckoutResumable] = useState(false);
+  const [onboardingToken, setOnboardingToken] = useState(() => readOnboardingToken());
   const planAvailable = Boolean(pricing);
   useEffect(() => {
     if (!["annual", "yearly"].includes(query.get("plan"))) return;
@@ -62,12 +108,24 @@ export function PaymentPage() {
   }, []);
   useEffect(() => {
     const controller = new AbortController();
-    apiFetch("/api/payment/config", { signal: controller.signal }).then(async response => {
+    apiFetch(marketingOnboarding ? "/api/onboarding/config" : "/api/payment/config", { signal: controller.signal }).then(async response => {
       if (!response.ok) throw new Error("Pricing is unavailable. Please reload.");
-      const data = await response.json(); setPricing(data);
-    }).catch(error => { if (error.name !== "AbortError") setPayMsg({ text: error.message, type: "error" }); });
+      const data = await response.json();
+      if (marketingOnboarding && !["phonepe", "simulated"].includes(data.gateway)) {
+        throw new Error("PhonePe checkout is not enabled yet.");
+      }
+      if (marketingOnboarding && data.gateway === "phonepe" && data.autoRenewEnabled !== true) {
+        throw new Error("PhonePe AutoPay is unavailable. Please retry later.");
+      }
+      setPricing(data);
+    }).catch(error => {
+      if (error.name !== "AbortError") {
+        setPayMsg({ text: error.message, type: "error" });
+        setCheckoutState("error");
+      }
+    });
     return () => controller.abort();
-  }, []);
+  }, [marketingOnboarding]);
   const [watchHref, setWatchHref] = useState("/courses.html");
 
   usePageStyle("react-page-style-payment", paymentPage.styles);
@@ -127,7 +185,66 @@ export function PaymentPage() {
     return response;
   }, [refreshAccessToken]);
 
+  const onboardingFetch = useCallback(async (url, options = {}) => {
+    const token = onboardingToken || readOnboardingToken();
+    if (!token) throw new Error("Checkout session expired. Please start again.");
+    return apiFetch(url, {
+      ...options,
+      headers: {
+        ...options.headers,
+        Authorization: `Bearer ${token}`,
+      },
+    });
+  }, [onboardingToken]);
+
+  const ensureOnboardingToken = useCallback(async () => {
+    const existing = onboardingToken || readOnboardingToken();
+    if (existing) return existing;
+    const response = await apiFetch("/api/onboarding/guest-session", { method: "POST" });
+    const data = await safeJsonResponse(response) || {};
+    if (!response.ok || !data.token) throw new Error(data.error || "Could not start checkout.");
+    saveOnboardingToken(data.token);
+    setOnboardingToken(data.token);
+    return data.token;
+  }, [onboardingToken]);
+
+  const completeMarketingOnboarding = useCallback(async () => {
+    setPayMsg({ text: "Confirming your PhonePe payment…", type: "info" });
+    const response = await onboardingFetch("/api/onboarding/handoff", { method: "POST" });
+    const data = await safeJsonResponse(response) || {};
+    if (!response.ok || !data.code) throw new Error(data.error || "Payment is still awaiting confirmation.");
+    clearOnboardingToken();
+    markLocalCourseAccess();
+    const signupUrl = `/signup.html?next=${encodeURIComponent("/courses.html")}#onboarding=${encodeURIComponent(data.code)}`;
+    window.location.replace(signupUrl);
+  }, [onboardingFetch]);
+
   useEffect(() => {
+    if (!marketingOnboarding) return undefined;
+    let cancelled = false;
+    (async () => {
+      try {
+        await ensureOnboardingToken();
+        if (cancelled) return;
+        if (returnedFromGateway) {
+          await completeMarketingOnboarding();
+          return;
+        }
+        setCheckoutState("pay");
+      } catch (error) {
+        if (!cancelled) {
+          setPayMsg({ text: error.message || "Could not start checkout.", type: "error" });
+          setCheckoutState("error");
+        }
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [completeMarketingOnboarding, ensureOnboardingToken, marketingOnboarding, returnedFromGateway]);
+
+  useEffect(() => {
+    if (marketingOnboarding) return undefined;
     if (!runtimeReady) return undefined;
     let cancelled = false;
     (async () => {
@@ -152,18 +269,25 @@ export function PaymentPage() {
         const cancelledTrialMandate = !nextTrialEligible
           && data.autoRenewEnabled === false
           && String(data.subscriptionType || "").toLowerCase() === "trial";
-        if ((data.accessGranted === true || data.hasActiveAccess === true) && !cancelledTrialMandate) {
+        const currentAccessKind = accessKind(data);
+        // An active trial grants limited learning access, but it is not full
+        // premium. Only treat it as a completed subscription when an active
+        // recurring mandate is already attached to it.
+        const existingSubscriptionReady = ["premium", "trial-subscription"].includes(currentAccessKind);
+        if (existingSubscriptionReady && !cancelledTrialMandate) {
           markLocalCourseAccess();
           if (!cancelled) {
+            setExistingAccessKind(currentAccessKind);
             configureAppOpenButton();
             setCheckoutState("subscribed");
           }
         } else if (!cancelled) {
           const mandateStatus = String(data.mandateStatus || "").toLowerCase();
-          const pendingMandate = data.pendingCheckout === true
+          const pendingPayment = data.pendingCheckout === true
             && !["cancelled", "expired", "completed", "paused"].includes(mandateStatus);
-          setPending(pendingMandate);
-          if (pendingMandate) {
+          setPending(pendingPayment);
+          setCheckoutResumable(data.checkoutResumable === true);
+          if (pendingPayment) {
             setPayMsg({ text: "An existing payment mandate is being confirmed. Check its status before starting another payment.", type: "info" });
           }
           setCheckoutState("pay");
@@ -175,23 +299,36 @@ export function PaymentPage() {
     return () => {
       cancelled = true;
     };
-  }, [authFetch, configureAppOpenButton, runtimeReady]);
+  }, [authFetch, configureAppOpenButton, runtimeReady, marketingOnboarding]);
 
   const initiatePayment = async () => {
     if (busyRef.current || !planAvailable || checkoutState !== "pay") return;
+    autoLaunchAttemptedRef.current = true;
     busyRef.current = true;
     setSubmitting(true);
     setPayMsg({ text: "", type: "" });
+    let authorizationReceived = false;
     try {
-      const response = await authFetch("/api/payment/initiate-trial", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ paymentType, mandateConsent: true, returnUrl: window.location.href }),
-      });
+      let response;
+      if (marketingOnboarding) {
+        const token = await ensureOnboardingToken();
+        response = await apiFetch("/api/onboarding/checkout", {
+          method: "POST",
+          headers: { "Content-Type": "application/json", Authorization: `Bearer ${token}` },
+          body: JSON.stringify({ paymentType, mandateConsent: true, returnUrl: window.location.href }),
+        });
+      } else {
+        response = await authFetch("/api/payment/initiate-trial", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ paymentType, mandateConsent: true, returnUrl: window.location.href }),
+        });
+      }
       const data = await safeJsonResponse(response) || {};
       if (!response.ok) throw new Error(data.error || data.message || `Payment initiation failed (${response.status})`);
       if (data.gateway === "razorpay") {
         const result = await openRazorpay({ ...data, paymentType });
+        authorizationReceived = true;
         setPending(true);
         setPayMsg({ text: "Verifying payment…", type: "info" });
         const verified = await authFetch("/api/payment/razorpay/verify", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(result) });
@@ -210,6 +347,7 @@ export function PaymentPage() {
       }
       if ((data.gateway === "phonepe" || data.gateway === "simulated") && data.redirectUrl) {
         setPending(true);
+        setCheckoutResumable(true);
         setPayMsg({ text: "Redirecting to secure PhonePe checkout…", type: "info" });
         window.location.assign(data.redirectUrl);
         return;
@@ -217,10 +355,12 @@ export function PaymentPage() {
       throw new Error("Secure checkout is unavailable. Please try again later.");
     } catch (error) {
       const message = error.message || "Payment initiation failed";
-      if (/mandate already exists|unfinished checkout/i.test(message)) {
+      if (authorizationReceived || /mandate already exists|unfinished checkout/i.test(message)) {
         setPending(true);
         setPayMsg({ text: "An existing payment mandate is being confirmed. Check its status before starting another payment.", type: "info" });
       } else {
+        setPending(false);
+        setCheckoutResumable(false);
         setPayMsg({ text: message, type: "error" });
       }
     } finally {
@@ -230,35 +370,62 @@ export function PaymentPage() {
   };
 
   useEffect(() => {
+    if (marketingOnboarding) return;
     if (checkoutState !== "pay" || !planAvailable || pending || autoLaunchAttemptedRef.current) return;
     autoLaunchAttemptedRef.current = true;
     void initiatePayment();
-  }, [checkoutState, planAvailable, paymentType, pending]);
+  }, [checkoutState, planAvailable, paymentType, pending, marketingOnboarding]);
+
+  useEffect(() => {
+    if (!marketingOnboarding || returnedFromGateway || checkoutState !== "pay" || !planAvailable || pending || autoLaunchAttemptedRef.current) return;
+    autoLaunchAttemptedRef.current = true;
+    void initiatePayment();
+  }, [checkoutState, marketingOnboarding, planAvailable, pending, returnedFromGateway]);
 
   const checkPayment = async () => {
     if (busyRef.current) return;
     busyRef.current = true; setSubmitting(true);
     try {
+      if (marketingOnboarding) {
+        await completeMarketingOnboarding();
+        return;
+      }
       const response = await authFetch("/api/payment/subscription-status");
       const data = await safeJsonResponse(response);
       if (!response.ok) throw new Error(data?.error || "Unable to check payment status.");
-      if (data?.accessGranted === true) {
+      const currentAccessKind = accessKind(data);
+      if (["premium", "trial-subscription"].includes(currentAccessKind)) {
         setPaymentCompleted(true); markLocalCourseAccess(); configureAppOpenButton(); setCheckoutState("subscribed");
-      } else if (data?.pendingCheckout === false
-        && ["cancelled", "expired", "completed", "paused"].includes(String(data?.mandateStatus || "").toLowerCase())) {
+      } else if (data?.pendingCheckout === false) {
         setPending(false);
+        setCheckoutResumable(false);
         setPayMsg({ text: "The previous checkout is no longer pending. You can start checkout again.", type: "info" });
       } else {
         setPending(true);
+        setCheckoutResumable(data?.checkoutResumable === true);
         setPayMsg({ text: "Still waiting for payment confirmation. Please check again shortly.", type: "info" });
       }
     } catch (error) { setPayMsg({ text: error.message, type: "error" }); }
     finally { busyRef.current = false; setSubmitting(false); }
   };
   const amount = (paise) => new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", minimumFractionDigits: 0, maximumFractionDigits: 2 }).format(paise / 100);
-  const trialPrice = pricing ? amount(pricing.trialAmountPaise) : "";
-  const monthlyPrice = pricing ? amount(pricing.subscriptionAmountPaise) : "";
-  const planLabel = trial ? `${trialPrice} trial` : "monthly subscription";
+  const trialPrice = pricing?.trialAmountPaise ? amount(pricing.trialAmountPaise) : "₹1";
+  const monthlyPrice = pricing?.subscriptionAmountPaise ? `${amount(pricing.subscriptionAmountPaise)}/month` : "₹499/month";
+  const currentPlanPrice = trial ? trialPrice : monthlyPrice;
+  const checkoutProviderName = pricing?.gateway === "phonepe" && pricing?.autoRenewEnabled === true ? "PhonePe" : "Razorpay";
+  const checkoutTitle = trial ? "Skillomate trial" : "Skillomate monthly access";
+  const checkoutDescription = trial
+      ? "Try Skillomate for 24 hours, then continue with the monthly plan."
+      : "Start monthly access to unlock the full course library.";
+  const checkoutPaymentCopy = `Continue securely through ${checkoutProviderName} to activate your Skillomate account.`;
+  const checkoutButtonLabel = explicitMonthly
+      ? `${payMsg.type === "error" ? "Try" : "Pay"} ${monthlyPrice}`
+      : payMsg.type === "error" ? "Try Checkout Again" : "Continue to secure payment";
+  const loginCopy = explicitMonthly
+      ? `Create an account or log in, then continue to secure checkout for ${monthlyPrice}.`
+      : `Create an account or log in, then continue to secure ${checkoutProviderName} payment.`;
+  const signupLabel = explicitMonthly ? "Create Account & Subscribe" : "Create Account & Continue";
+  const planLabel = trial ? `${trialPrice} trial` : `${monthlyPrice} membership`;
 
   return (
     <div className={`react-page-root${directApp ? " direct-app-payment" : ""}`} data-page="payment.html">
@@ -281,17 +448,15 @@ export function PaymentPage() {
 
         {checkoutState === "pay" && planAvailable && !submitting && !pending ? (
           <div className="checkout-launcher-card">
-            <h1>Subscription plans</h1>
-            <h2>{trial ? `${trialPrice} for ${pricing.trialHours} hours` : `${monthlyPrice}/month`}</h2>
-            <p>Full course access, lesson notes and AI learning tools.</p>
-            <p>{trial ? `Pay ${trialPrice} now. After ${pricing.trialHours} hours, your subscription renews at ${monthlyPrice}/month through AutoPay until cancelled.` : `Pay ${monthlyPrice} now. Your subscription renews at ${monthlyPrice}/month through AutoPay until cancelled.`}</p>
-            {!trialEligible ? <p>The introductory trial is not available for this account.</p> : null}
-            <p>Cancel auto-renewal anytime.</p>
+            <h1>{checkoutTitle}</h1>
+            <h2>{currentPlanPrice}</h2>
+            <p>{checkoutDescription}</p>
+            <p>{checkoutPaymentCopy}</p>
             {payMsg.text ? <p role={payMsg.type === "error" ? "alert" : "status"}>{payMsg.text}</p> : null}
             <button className="checkout-launcher-primary" type="button" onClick={initiatePayment}>
-              {payMsg.type === "error" ? "Try Checkout Again" : trial ? `Pay ${trialPrice} and start trial` : `Pay ${monthlyPrice} and subscribe`}
+              {checkoutButtonLabel}
             </button>
-            <p>By continuing, you agree to the recurring payment terms above.</p>
+            <p>After successful payment, your Skillomate access will open on this account.</p>
             <a href="/courses" className="checkout-launcher-secondary">{directApp ? "Back to app" : "Back to courses"}</a>
           </div>
         ) : null}
@@ -299,17 +464,21 @@ export function PaymentPage() {
         {checkoutState === "login" ? (
           <div className="checkout-launcher-card">
             <h1>Log in to continue</h1>
-            <p>Log in to see your eligible subscription plan and price before paying.</p>
+            <p>{loginCopy}</p>
             <a id="loginBtn" href={`/login.html?next=${encodeURIComponent(window.location.href)}`} className="checkout-launcher-primary">Log In</a>
-            <a id="signupBtn" href={`/signup.html?next=${encodeURIComponent(window.location.href)}`} className="checkout-launcher-secondary">Create Account</a>
+            <a id="signupBtn" href={`/signup.html?next=${encodeURIComponent(window.location.href)}`} className="checkout-launcher-secondary">{signupLabel}</a>
           </div>
         ) : null}
 
         {checkoutState === "subscribed" ? (
           <div className="checkout-launcher-card">
             <CheckIcon />
-            <h1>{paymentCompleted ? "Payment Successful" : "Premium access is active"}</h1>
-            <p>{paymentCompleted ? "Your payment was verified and access is ready." : "No additional payment is required."}</p>
+            <h1>{paymentCompleted ? "Payment Successful" : existingAccessKind === "trial-subscription" ? "Trial subscription is active" : "Premium access is active"}</h1>
+            <p>{paymentCompleted
+              ? "Your payment was verified and access is ready."
+              : existingAccessKind === "trial-subscription"
+                ? "Your trial is active and monthly renewal is already set up."
+                : "No additional payment is required."}</p>
             <a id="watchNowBtn" href={watchHref} className="checkout-launcher-primary">Start Learning</a>
           </div>
         ) : null}
@@ -320,9 +489,16 @@ export function PaymentPage() {
             <p className={payMsg.type === "error" || !planAvailable ? "checkout-launcher-error" : ""} role={payMsg.type === "error" || !planAvailable ? "alert" : "status"}>
               {payMsg.text || "Checkout could not be opened. Please try again."}
             </p>
-            <button className="checkout-launcher-primary" type="button" disabled={submitting || !planAvailable} onClick={pending ? checkPayment : initiatePayment}>
-              {submitting ? "Please wait…" : pending ? "Check payment status" : "Try Checkout Again"}
-            </button>
+            {(!pending || checkoutResumable) ? (
+              <button className="checkout-launcher-primary" type="button" disabled={submitting || !planAvailable} onClick={initiatePayment}>
+                {submitting ? "Please wait…" : checkoutResumable ? "Resume PhonePe checkout" : "Try Checkout Again"}
+              </button>
+            ) : null}
+            {pending ? (
+              <button className="checkout-launcher-secondary" type="button" disabled={submitting} onClick={checkPayment}>
+                Check payment status
+              </button>
+            ) : null}
             <a href="/courses.html" className="checkout-launcher-secondary">{directApp ? "Back to app" : "Back to Courses"}</a>
           </div>
         ) : null}

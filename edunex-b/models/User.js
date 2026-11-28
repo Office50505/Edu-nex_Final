@@ -2,6 +2,16 @@ const mongoose = require('mongoose');
 
 const userSchema = new mongoose.Schema({
   fullName: String,
+  aiConsent: {
+    type: new mongoose.Schema({
+      granted: { type: Boolean, required: true },
+      policyVersion: { type: String, required: true },
+      providerVersion: { type: String, required: true },
+      decidedAt: { type: Date, required: true },
+    }, { _id: false }),
+    default: undefined,
+    select: false,
+  },
   email: { type: String, default: null },
   passwordHash: String,
   isOnTrial: { type: Boolean, default: true },
@@ -63,10 +73,6 @@ const userSchema = new mongoose.Schema({
     default: undefined,
   },
   deviceToken: { type: String, default: null, select: false },
-  aiConsentGranted: { type: Boolean, default: false, select: false },
-  aiConsentPolicyVersion: { type: String, default: null, select: false },
-  aiConsentProviderVersion: { type: String, default: null, select: false },
-  aiConsentDecidedAt: { type: Date, default: null, select: false },
   marketingOptIn: { type: Boolean, default: false },
   isTester: { type: Boolean, default: false },
   testerSince: { type: Date, default: null },

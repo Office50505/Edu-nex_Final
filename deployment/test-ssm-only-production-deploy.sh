@@ -12,8 +12,13 @@ trap 'rm -rf -- "$self_test_directory"' EXIT
 repository="$self_test_directory/repository"
 backend="$repository/edunex-b"
 frontend="$repository/edunex-f"
-mkdir -p "$backend" "$frontend" "$self_test_directory/bin" "$self_test_directory/logs"
-touch "$backend/ssm-bootstrap.js" "$backend/package-lock.json" "$frontend/package-lock.json"
+marketing="$repository/marketing-web"
+mkdir -p "$backend" "$frontend" "$marketing" "$self_test_directory/bin" "$self_test_directory/logs"
+touch "$backend/ssm-bootstrap.js" "$backend/package-lock.json" "$frontend/package-lock.json" \
+  "$marketing/package.json" "$marketing/package-lock.json"
+backend_pwd="$(cd "$backend" && pwd)"
+frontend_pwd="$(cd "$frontend" && pwd)"
+marketing_pwd="$(cd "$marketing" && pwd)"
 ln -s "$backend" "$self_test_directory/active-backend"
 test ! -e "$backend/.env"
 
@@ -46,7 +51,8 @@ case "$*" in
     if test "${FAKE_TRACKED_CONFIG:-}" = target; then exit 0; fi
     exit 1
     ;;
-  *'diff --quiet'*|*'diff --cached --quiet'*|*'fetch --prune origin main'*|*'checkout main'*|*'ls-files --error-unmatch '*|*'status --short'*) : ;;
+  *'cat-file -e '*'^{commit}'*) : ;;
+  *'diff --quiet'*|*'diff --cached --quiet'*|*'fetch --prune origin main'*|*'fetch --prune origin '*|*'checkout main'*|*'ls-files --error-unmatch '*|*'status --short'*) : ;;
   *'ls-files --others --exclude-standard'*) : ;;
   *'rev-parse origin/main'*) printf '%s\n' "$FAKE_NEW_COMMIT" ;;
   *'rev-parse HEAD'*) cat "$FAKE_GIT_HEAD" ;;
@@ -63,7 +69,10 @@ if test "${1:-}" = ssm-bootstrap.js && test "${2:-}" = --check; then
   printf 'ssm|%s|%s\n' "${NODE_ENV:-missing}" "${SKILLOMATE_CONFIG_SOURCE:-missing}" >>"$FAKE_EVENTS"
   if test "${FAKE_SSM_FAILURE:-}" = always || {
     test "${FAKE_SSM_FAILURE:-}" = after-reset &&
-    test "$(cat "$FAKE_GIT_HEAD")" = "$FAKE_NEW_COMMIT";
+    test "$(cat "$FAKE_GIT_HEAD")" = "${FAKE_DEPLOYED_COMMIT:-$FAKE_NEW_COMMIT}";
+  } || {
+    test "${FAKE_SSM_FAILURE:-}" = old-only &&
+    test "$(cat "$FAKE_GIT_HEAD")" != "$FAKE_NEW_COMMIT";
   }; then
     echo 'SSM CONFIG CHECK FAILURE'
     exit 1
@@ -135,7 +144,7 @@ FAKE_CURL
 cat >"$self_test_directory/bin/npm" <<'FAKE_NPM'
 #!/usr/bin/env bash
 set -Eeuo pipefail
-printf '%s\n' "$*" >>"$FAKE_NPM_CALLS"
+printf '%s|%s\n' "$PWD" "$*" >>"$FAKE_NPM_CALLS"
 FAKE_NPM
 cat >"$self_test_directory/bin/ss" <<'FAKE_SS'
 #!/usr/bin/env bash
@@ -179,8 +188,12 @@ reset_case() {
 }
 
 run_deploy() {
+  local deploy_arguments=("${EXPECTED_DEPLOY_COMMIT:-$FAKE_NEW_COMMIT}")
+  if test "${TEST_BACKEND_ONLY:-no}" = yes; then
+    deploy_arguments+=(--backend-only)
+  fi
   env NODE_ENV=development SKILLOMATE_CONFIG_SOURCE=dotenv \
-    "$@" bash "$self_test_directory/deploy.sh" "$FAKE_NEW_COMMIT"
+    "$@" bash "$self_test_directory/deploy.sh" "${deploy_arguments[@]}"
 }
 
 reset_case
@@ -188,6 +201,11 @@ run_deploy >"$self_test_directory/success.out" 2>&1
 grep -q '^DEPLOYMENT SUCCESS$' "$self_test_directory/success.out"
 test "$(cat "$FAKE_GIT_HEAD")" = "$FAKE_NEW_COMMIT"
 test "$(grep -c '^ssm|production|ssm$' "$FAKE_EVENTS")" -eq 2
+grep -q "^$frontend_pwd|ci --no-audit --no-fund$" "$FAKE_NPM_CALLS"
+grep -q "^$marketing_pwd|ci --no-audit --no-fund$" "$FAKE_NPM_CALLS"
+grep -q "^$frontend_pwd|run build$" "$FAKE_NPM_CALLS"
+grep -q "^$backend_pwd|ci --omit=dev --no-audit --no-fund$" "$FAKE_NPM_CALLS"
+test "$(cut -d'|' -f1,2 "$FAKE_NPM_CALLS" | paste -sd, -)" = "$frontend_pwd|ci --no-audit --no-fund,$marketing_pwd|ci --no-audit --no-fund,$frontend_pwd|run build,$backend_pwd|ci --omit=dev --no-audit --no-fund"
 grep -q "^start|$backend/ssm-bootstrap.js --name skillomate_backend --cwd $backend|production|ssm$" "$FAKE_PM2_CALLS"
 "$REAL_NODE" -e '
   const fs = require("fs");
@@ -200,15 +218,76 @@ test "$(cut -d'|' -f1 "$FAKE_EVENTS" | paste -sd, -)" = 'ssm,ssm,pm2-start'
 test ! -e "$backend/.env"
 
 reset_case
+# A backend-only rollout must work without any frontend or marketing checkout.
+mv "$frontend" "$repository/frontend-saved"
+mv "$marketing" "$repository/marketing-saved"
+TEST_BACKEND_ONLY=yes run_deploy >"$self_test_directory/backend-only.out" 2>&1
+grep -q '^DEPLOYMENT SUCCESS$' "$self_test_directory/backend-only.out"
+grep -q '^scope=backend-only$' "$self_test_directory/backend-only.out"
+test "$(cat "$FAKE_GIT_HEAD")" = "$FAKE_NEW_COMMIT"
+test "$(cat "$FAKE_NPM_CALLS")" = "$backend_pwd|ci --omit=dev --no-audit --no-fund"
+test "$(cut -d'|' -f1 "$FAKE_EVENTS" | paste -sd, -)" = 'ssm,ssm,pm2-start'
+
+reset_case
 set +e
-run_deploy FAKE_SSM_FAILURE=always >"$self_test_directory/preflight-failure.out" 2>&1
-preflight_status=$?
+TEST_BACKEND_ONLY=yes run_deploy FAKE_READY_FAILURE=on-new >"$self_test_directory/backend-only-rollback.out" 2>&1
+backend_rollback_status=$?
 set -e
-test "$preflight_status" -eq 29
-grep -q 'SSM check failed before changing production' "$self_test_directory/preflight-failure.out"
+test "$backend_rollback_status" -eq 1
+grep -q '^ROLLBACK SUCCESSFUL$' "$self_test_directory/backend-only-rollback.out"
+test "$(cat "$FAKE_GIT_HEAD")" = "$old_commit"
+test "$(wc -l <"$FAKE_NPM_CALLS" | tr -d ' ')" -eq 2
+test "$(grep -c "^$backend_pwd|ci --omit=dev --no-audit --no-fund$" "$FAKE_NPM_CALLS")" -eq 2
+test "$(grep -c '^ssm|production|ssm$' "$FAKE_EVENTS")" -eq 3
+grep -q '^restart|skillomate_backend --update-env|production|ssm$' "$FAKE_PM2_CALLS"
+mv "$repository/frontend-saved" "$frontend"
+mv "$repository/marketing-saved" "$marketing"
+
+reset_case
+run_deploy FAKE_SSM_FAILURE=old-only >"$self_test_directory/target-bootstrap-success.out" 2>&1
+grep -q '^DEPLOYMENT SUCCESS$' "$self_test_directory/target-bootstrap-success.out"
+test "$(cat "$FAKE_GIT_HEAD")" = "$FAKE_NEW_COMMIT"
+test "$(grep -c '^ssm|production|ssm$' "$FAKE_EVENTS")" -eq 2
+test "$(cut -d'|' -f1 "$FAKE_EVENTS" | paste -sd, -)" = 'ssm,ssm,pm2-start'
+test ! -e "$backend/.env"
+
+reset_case
+EXPECTED_DEPLOY_COMMIT=cccccccccccccccccccccccccccccccccccccccc \
+FAKE_DEPLOYED_COMMIT=cccccccccccccccccccccccccccccccccccccccc \
+  run_deploy >"$self_test_directory/pinned-target.out" 2>&1
+grep -q '^DEPLOYMENT SUCCESS$' "$self_test_directory/pinned-target.out"
+grep -q 'origin/main advanced during rollout; continuing pinned deployment target cccccccccccccccccccccccccccccccccccccccc' "$self_test_directory/pinned-target.out"
+grep -q '^current_origin_main=bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb$' "$self_test_directory/pinned-target.out"
+grep -q '^commit=cccccccccccccccccccccccccccccccccccccccc$' "$self_test_directory/pinned-target.out"
+test "$(cat "$FAKE_GIT_HEAD")" = cccccccccccccccccccccccccccccccccccccccc
+grep -q 'reset --hard cccccccccccccccccccccccccccccccccccccccc' "$FAKE_GIT_CALLS"
+if grep -q 'reset --hard bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' "$FAKE_GIT_CALLS"; then
+  echo 'Pinned rollout deployed the newer origin/main commit.' >&2
+  exit 1
+fi
+unset EXPECTED_DEPLOY_COMMIT FAKE_DEPLOYED_COMMIT
+test ! -e "$backend/.env"
+
+reset_case
+"$REAL_NODE" -e '
+  const fs = require("fs");
+  fs.writeFileSync(process.env.FAKE_PM2_STATE, JSON.stringify([{
+    name: "skillomate_backend", pm2_env: { pm_exec_path: process.env.FAKE_BACKEND + "/ssm-bootstrap.js",
+      status: "online", NODE_ENV: "production", SKILLOMATE_CONFIG_SOURCE: "ssm" }
+  }]));
+'
+set +e
+run_deploy FAKE_SSM_FAILURE=always >"$self_test_directory/target-ssm-failure.out" 2>&1
+target_ssm_status=$?
+set -e
+test "$target_ssm_status" -eq 1
+grep -q 'target SSM check failed before dependency install or PM2 restart' "$self_test_directory/target-ssm-failure.out"
+grep -q '^ROLLBACK SUCCESSFUL$' "$self_test_directory/target-ssm-failure.out"
 test "$(cat "$FAKE_GIT_HEAD")" = "$old_commit"
 test ! -s "$FAKE_PM2_CALLS"
-! grep -q 'reset --hard' "$FAKE_GIT_CALLS"
+test "$(grep -c '^ssm|production|ssm$' "$FAKE_EVENTS")" -eq 1
+grep -q "reset --hard $FAKE_NEW_COMMIT" "$FAKE_GIT_CALLS"
+grep -q "reset --hard $old_commit" "$FAKE_GIT_CALLS"
 test ! -e "$backend/.env"
 
 reset_case
@@ -230,7 +309,7 @@ fi
 grep -q '^ROLLBACK SUCCESSFUL$' "$self_test_directory/post-reset-failure.out"
 test "$(cat "$FAKE_GIT_HEAD")" = "$old_commit"
 test ! -s "$FAKE_PM2_CALLS"
-test "$(grep -c '^ssm|production|ssm$' "$FAKE_EVENTS")" -eq 2
+test "$(grep -c '^ssm|production|ssm$' "$FAKE_EVENTS")" -eq 1
 test ! -e "$backend/.env"
 
 reset_case
@@ -286,8 +365,11 @@ JS
 
 echo 'SSM-ONLY PRODUCTION DEPLOYMENT SELF-TEST PASSED'
 echo 'missing_env=deployment_success'
-echo 'ssm_preflight_failure=no_checkout_or_pm2_restart'
+echo 'target_bootstrap=used_for_ssm_validation'
+echo 'target_ssm_failure=old_checkout_restored_without_pm2_restart'
 echo 'post_reset_ssm_failure=rollback_without_pm2_restart'
 echo 'post_restart_failure=ssm_checked_rollback'
 echo 'tracked_config_commits=blocked_before_change'
+echo 'marketing_web_dependencies=installed_before_frontend_build'
+echo 'backend_only=skips_frontend_and_marketing_on_deploy_and_rollback'
 echo 'ssm_server_startup=dotenv_not_loaded'

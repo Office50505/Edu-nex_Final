@@ -45,3 +45,13 @@ export function LessonRedirectPage() {
     />
   );
 }
+
+export function MarketingWebRedirectPage() {
+  const href = route("marketing-web.html");
+
+  useEffect(() => {
+    window.location.replace(href);
+  }, [href]);
+
+  return null;
+}

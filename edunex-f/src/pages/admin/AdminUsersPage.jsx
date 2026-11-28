@@ -2,8 +2,10 @@ import { AdminWrite, AdminEditFields } from "./AdminPermissions.jsx";
 import { DeletionRequests } from "./DeletionRequests";
 import { csvEscape } from "./adminExport.js";
 import { useDeferredValue, useEffect, useMemo, useState } from "react";
+import { createPortal } from "react-dom";
 import { AdminShell, Message } from "./AdminShell.jsx";
 import { api, adminJson, formatDate, formatDateTime, formatNumber, formatWatchDuration, requireAdmin } from "./adminApi.js";
+import { AdminDateRangeFilter, dateInRange, defaultDateRange } from "./AdminDateRangeFilter.jsx";
 import { useViewportLock } from "../../hooks/useViewportLock.js";
 
 const segments = [
@@ -35,6 +37,43 @@ function isTrialStatus(status) {
   return ["trial", "1rs trial"].includes(status);
 }
 
+function hasTrialHistory(user) {
+  const summary = billing(user);
+  return isTrialStatus(effectiveSubscriptionStatus(user))
+    || Boolean(summary.trialStartedAt || summary.trialExpiresAt)
+    || String(summary.subscriptionType || "").toLowerCase() === "trial";
+}
+
+function hasPaidHistory(user) {
+  const summary = billing(user);
+  return ["active", "subscribed"].includes(effectiveSubscriptionStatus(user))
+    || String(summary.mandateStatus || "").toLowerCase() === "active"
+    || Boolean(summary.autoRenewEnabled)
+    || Boolean(summary.inGracePeriod)
+    || Number(summary.amount || 0) > 0
+    || (Array.isArray(user.purchasedCourses) && user.purchasedCourses.length > 0)
+    || (Array.isArray(user.courseEntitlements) && user.courseEntitlements.some((item) => item?.accessType !== "trial"));
+}
+
+function isLeadUser(user) {
+  return !hasTrialHistory(user) && !hasPaidHistory(user);
+}
+
+function effectiveSubscriptionStatus(user) {
+  const summary = billing(user);
+  const rawStatus = String(user.subscriptionStatus || "").toLowerCase();
+  const billingStatus = String(summary.subscriptionStatus || "").toLowerCase();
+  if (summary.inGracePeriod) return "grace";
+  if (["active", "subscribed"].includes(billingStatus)) return billingStatus;
+  if (["active", "subscribed"].includes(rawStatus)) return rawStatus;
+  if (isTrialStatus(billingStatus)) return billingStatus;
+  if (isTrialStatus(rawStatus)) return rawStatus;
+  if (["cancelled", "expired"].includes(billingStatus)) return billingStatus;
+  if (["cancelled", "expired"].includes(rawStatus)) return rawStatus;
+  if (String(summary.mandateStatus || "").toLowerCase() === "active" || summary.autoRenewEnabled) return "subscribed";
+  return rawStatus || "none";
+}
+
 function dateHasPassed(value) {
   if (!value) return false;
   const date = new Date(value);
@@ -46,21 +85,28 @@ function trialEndValue(user) {
 }
 
 function isTrialExpired(user) {
-  return isTrialStatus(user.subscriptionStatus) && dateHasPassed(trialEndValue(user));
+  return isTrialStatus(effectiveSubscriptionStatus(user)) && dateHasPassed(trialEndValue(user));
 }
 
 function subscriptionDisplayStatus(user) {
-  return isTrialExpired(user) ? "trial expired" : user.subscriptionStatus || "none";
+  if (billing(user).inGracePeriod) return "grace period";
+  return isTrialExpired(user) ? "trial expired" : effectiveSubscriptionStatus(user);
 }
 
 function accessEndLabel(user) {
+  if (billing(user).inGracePeriod) return "Grace ends";
   if (isTrialExpired(user)) return "Trial ended";
-  return isTrialStatus(user.subscriptionStatus) ? "Trial ends" : "Subscription ends";
+  return isTrialStatus(effectiveSubscriptionStatus(user)) ? "Trial ends" : "Subscription ends";
 }
 
 function accessEndDate(user) {
-  const endValue = trialEndValue(user) || user.subscriptionExpiry;
-  if (!endValue) return user.subscriptionStatus === "none" || !user.subscriptionStatus ? "No subscription" : "Not recorded";
+  const summary = billing(user);
+  const endValue = summary.inGracePeriod
+    ? summary.graceExpiresAt
+    : isTrialStatus(effectiveSubscriptionStatus(user))
+      ? trialEndValue(user)
+      : summary.currentPeriodEnd || user.subscriptionExpiry;
+  if (!endValue) return effectiveSubscriptionStatus(user) === "none" ? "No subscription" : "Not recorded";
   const date = new Date(endValue);
   if (Number.isNaN(date.getTime())) return "Not recorded";
   return `${date.toLocaleString("en-IN", {
@@ -71,6 +117,7 @@ function accessEndDate(user) {
 
 function statusBadgeClass(status) {
   if (["active", "subscribed"].includes(status)) return "good";
+  if (status === "grace period") return "warn";
   if (["1rs trial", "trial"].includes(status)) return "warn";
   if (["cancelled", "expired", "trial expired"].includes(status)) return "bad";
   return "";
@@ -97,8 +144,9 @@ function isVerified(user) {
 }
 
 function lifecycleLabel(user) {
+  if (billing(user).inGracePeriod) return "Grace period";
   if (isTrialExpired(user)) return "Trial expired";
-  const status = user.subscriptionStatus || "none";
+  const status = effectiveSubscriptionStatus(user);
   if (["active", "subscribed"].includes(status)) return "Customer";
   if (isTrialStatus(status)) return "Trial learner";
   if (["cancelled", "expired"].includes(status)) return "Retention";
@@ -149,6 +197,8 @@ function billingGatewayLabel(user) {
   if (!gateway) return "Gateway not recorded";
   if (gateway.toLowerCase() === "phonepe") return "PhonePe";
   if (gateway.toLowerCase() === "razorpay") return "Razorpay";
+  if (gateway.toLowerCase() === "google_play") return "Google Play";
+  if (gateway.toLowerCase() === "app_store") return "App Store";
   return gateway.replaceAll("_", " ");
 }
 
@@ -158,25 +208,52 @@ function billingDate(value) {
 
 function mandateLabel(user) {
   const summary = billing(user);
+  const gateway = String(summary.gateway || "").toLowerCase();
+  const providerStatus = String(summary.providerStatus || "").toUpperCase();
+  if (["google_play", "app_store"].includes(gateway)) {
+    if (summary.inGracePeriod) return "Store billing grace period";
+    if (summary.autoRenewEnabled && effectiveSubscriptionStatus(user) === "active") return "Store subscription active";
+    if (effectiveSubscriptionStatus(user) === "active") return "Store access active · renewal off";
+    if (["EXPIRED", "REVOKED", "REFUNDED"].some((state) => providerStatus.includes(state))) return "Store subscription ended";
+    return "Store subscription not active";
+  }
   const status = String(summary.mandateStatus || "").toLowerCase();
   if (status === "active") return "AutoPay active";
+  if (status === "authenticated") return "Mandate authenticated";
+  if (status === "created") return "Mandate created";
   if (status === "cancelled") return "Mandate cancelled";
+  if (status === "completed") return "Mandate completed";
   if (status === "expired") return "Mandate expired";
   if (status === "halted") return "Mandate halted";
+  if (status === "paused") return "Mandate paused";
   if (status === "pending") return "Mandate pending";
-  return "Mandate not started";
+  if (summary.gateway === "phonepe" && summary.phonePeMandateId && summary.autoRenewEnabled) return "AutoPay active";
+  if (summary.gateway === "phonepe" && !summary.phonePeMandateId) return "No mandate";
+  return "Mandate not recorded";
+}
+
+function billingAuthorizationTitle(user) {
+  return ["google_play", "app_store"].includes(String(billing(user).gateway || "").toLowerCase())
+    ? "Store billing"
+    : "Mandate";
 }
 
 function mandateBadgeClass(user) {
+  const summary = billing(user);
+  if (["google_play", "app_store"].includes(String(summary.gateway || "").toLowerCase())) {
+    if (summary.inGracePeriod) return "warn";
+    return effectiveSubscriptionStatus(user) === "active" ? "good" : "bad";
+  }
   const status = String(billing(user).mandateStatus || "").toLowerCase();
-  if (status === "active") return "good";
-  if (status === "cancelled" || status === "expired" || status === "halted") return "bad";
-  if (status === "pending") return "warn";
+  if (status === "active" || status === "authenticated") return "good";
+  if (status === "cancelled" || status === "expired" || status === "halted" || status === "paused") return "bad";
+  if (status === "pending" || status === "created") return "warn";
   return "";
 }
 
 function billingOneLine(user) {
   const summary = billing(user);
+  if (summary.inGracePeriod) return `${billingGatewayLabel(user)} · Grace period · Ends ${formatDate(summary.graceExpiresAt)}`;
   const trialEndedAt = trialEndValue(user);
   const renewalAnchor = summary.nextBillingAt || trialEndedAt;
   const nextDate = summary.cancelledAt
@@ -202,7 +279,7 @@ function presenceLabel(user) {
 function matchesSegment(user, segment) {
   if (segment === "trash") return Boolean(user.deletedAt);
   if (user.deletedAt) return false;
-  const status = user.subscriptionStatus || "none";
+  const status = effectiveSubscriptionStatus(user);
   if (segment === "paying") return ["active", "subscribed"].includes(status);
   if (segment === "trial") return isTrialStatus(status);
   if (segment === "needs_attention") return isTrialExpired(user) || !isVerified(user) || ["cancelled", "expired", "none"].includes(status) || totalCourses(user) === 0;
@@ -220,8 +297,15 @@ function userSearchText(user) {
     user.mobileNumber,
     user._id,
     user.subscriptionStatus,
+    effectiveSubscriptionStatus(user),
+    subscriptionDisplayStatus(user),
     user.gender,
     user.age,
+    user.mobileSession?.deviceName,
+    user.mobileSession?.deviceModel,
+    user.mobileSession?.osVersion,
+    user.mobileSession?.appVersion,
+    user.mobileSession?.appBuild,
     ...(user.progressCourses || []).map((course) => course.courseTitle),
   ].filter(Boolean).join(" ").toLowerCase();
 }
@@ -361,7 +445,7 @@ function LearnerDetailDrawer({ user, courses, tab, setTab, onClose, purchaseHist
       </div>
       {tab === "Overview" ? (
         <div className="crm-detail-grid">
-          <DetailStat label="User ID" value={user._id || "No ID"} /><DetailStat label="Presence" value={user.presence?.isOnline ? "Online now" : `Offline · ${formatDateTime(user.presence?.lastSeenAt || user.lastActiveAt)}`} /><DetailStat label="Lifecycle" value={lifecycleLabel(user)} /><DetailStat label="Subscription" value={subscriptionDisplayStatus(user)} /><DetailStat label="Gateway" value={billingGatewayLabel(user)} /><DetailStat label="Mandate" value={mandateLabel(user)} /><DetailStat label="Provider status" value={billing(user).providerStatus || billing(user).billingPhase || "Not recorded"} /><DetailStat label="Subscription started" value={billingDate(billing(user).subscriptionStartedAt)} /><DetailStat label="Trial started" value={billingDate(billing(user).trialStartedAt)} /><DetailStat label="Trial ends" value={billingDate(billing(user).trialExpiresAt)} /><DetailStat label="Next billing" value={billingDate(billing(user).nextBillingAt)} /><DetailStat label="Cancelled at" value={billingDate(billing(user).cancelledAt)} /><DetailStat label={accessEndLabel(user)} value={accessEndDate(user)} /><DetailStat label="Verified" value={isVerified(user) ? "Yes" : "Pending"} /><DetailStat label="Joined" value={formatDateTime(user.createdAt)} /><DetailStat label="Last active" value={formatDate(user.presence?.lastSeenAt || user.lastActiveAt || watch.lastWatchedAt)} /><DetailStat label="Last IP address" value={user.networkSummary?.ipAddress || "Not recorded"} /><DetailStat label="IP recorded" value={user.networkSummary?.recordedAt ? formatDateTime(user.networkSummary.recordedAt) : "Not recorded"} /><DetailStat label="Watch time" value={formatWatchDuration(watchMinutes(user))} /><DetailStat label="Average completion" value={`${formatNumber(progressAverage(user))}%`} />
+          <DetailStat label="User ID" value={user._id || "No ID"} /><DetailStat label="Presence" value={user.presence?.isOnline ? "Online now" : `Offline · ${formatDateTime(user.presence?.lastSeenAt || user.lastActiveAt)}`} /><DetailStat label="Lifecycle" value={lifecycleLabel(user)} /><DetailStat label="Subscription" value={subscriptionDisplayStatus(user)} /><DetailStat label="Gateway" value={billingGatewayLabel(user)} /><DetailStat label={billingAuthorizationTitle(user)} value={mandateLabel(user)} /><DetailStat label="Provider status" value={billing(user).providerStatus || billing(user).billingPhase || "Not recorded"} /><DetailStat label="Product" value={billing(user).productId || "Not recorded"} /><DetailStat label="Base plan" value={billing(user).basePlanId || "Not recorded"} /><DetailStat label="Offer" value={billing(user).offerId || "Not recorded"} /><DetailStat label="Provider order" value={billing(user).providerOrderId || "Not recorded"} /><DetailStat label="Last provider verification" value={billingDate(billing(user).lastVerifiedAt)} /><DetailStat label="Subscription started" value={billingDate(billing(user).subscriptionStartedAt)} /><DetailStat label="Trial started" value={billingDate(billing(user).trialStartedAt)} /><DetailStat label="Trial ends" value={billingDate(billing(user).trialExpiresAt)} /><DetailStat label="Next billing" value={billingDate(billing(user).nextBillingAt)} /><DetailStat label="Cancelled at" value={billingDate(billing(user).cancelledAt)} /><DetailStat label={accessEndLabel(user)} value={accessEndDate(user)} /><DetailStat label="Verified" value={isVerified(user) ? "Yes" : "Pending"} /><DetailStat label="Joined" value={formatDateTime(user.createdAt)} /><DetailStat label="Last active" value={formatDate(user.presence?.lastSeenAt || user.lastActiveAt || watch.lastWatchedAt)} /><DetailStat label="Last IP address" value={user.networkSummary?.ipAddress || "Not recorded"} /><DetailStat label="IP recorded" value={user.networkSummary?.recordedAt ? formatDateTime(user.networkSummary.recordedAt) : "Not recorded"} />{user.mobileSession ? <><DetailStat label="Mobile platform" value={user.mobileSession.platform?.toUpperCase() || "Not recorded"} /><DetailStat label="Device" value={user.mobileSession.deviceModel || user.mobileSession.deviceName || "Not recorded"} /><DetailStat label="OS version" value={user.mobileSession.osVersion || "Not recorded"} /><DetailStat label="App version" value={user.mobileSession.appVersion ? `${user.mobileSession.appVersion}${user.mobileSession.appBuild ? ` (${user.mobileSession.appBuild})` : ""}` : "Not recorded"} /><DetailStat label="First app session" value={user.mobileSession.firstSeenAt ? formatDateTime(user.mobileSession.firstSeenAt) : "Not recorded"} /><DetailStat label="Last app session" value={user.mobileSession.lastSeenAt ? formatDateTime(user.mobileSession.lastSeenAt) : "Not recorded"} /><DetailStat label="App sessions" value={formatNumber(user.mobileSession.sessionCount)} /><DetailStat label="Push enabled" value={user.mobileSession.pushEnabled ? "Yes" : "No"} /></> : null}<DetailStat label="Watch time" value={formatWatchDuration(watchMinutes(user))} /><DetailStat label="Average completion" value={`${formatNumber(progressAverage(user))}%`} />
         </div>
       ) : null}
       {tab === "Registration" ? <RegistrationDetails user={user} /> : null}
@@ -379,15 +463,30 @@ function LearnerDetailDrawer({ user, courses, tab, setTab, onClose, purchaseHist
   );
 }
 
-export function AdminUsersPage({ audience = "learners" } = {}) {
+export function AdminUsersPage({ audience = "learners", paymentGateway = "", mobilePlatform = "" } = {}) {
   const testerMode = audience === "testers";
+  const leadsMode = audience === "leads";
+  const trialsMode = audience === "trials";
+  const gatewayFilter = String(paymentGateway || "").trim().toLowerCase();
+  const platformFilter = ["ios", "android"].includes(String(mobilePlatform || "").trim().toLowerCase()) ? String(mobilePlatform).trim().toLowerCase() : "";
+  const mobileMode = Boolean(platformFilter);
+  const platformTitle = platformFilter === "ios" ? "iOS" : platformFilter === "android" ? "Android" : "";
+  const gatewayTitle = gatewayFilter === "phonepe" ? "PhonePe" : gatewayFilter === "razorpay" ? "Razorpay" : "";
   const entityLabel = testerMode ? "tester" : "learner";
   const entityLabelTitle = testerMode ? "Tester" : "Learner";
-  const pageTitle = testerMode ? "Test Account Management" : "User Management";
+  const pageTitle = mobileMode ? `${platformTitle} App Users` : testerMode ? "Test Account Management" : leadsMode ? "Lead Management" : trialsMode ? "Trial Learners" : gatewayTitle ? `${gatewayTitle} Payment Users` : "All Learners";
   const pageSubtitle = testerMode
     ? "CRM-style tester records with the same account, subscription, course, and deletion controls."
-    : "CRM-style learner records with subscription status, verification health, engagement, and course progress.";
-  const pageKey = testerMode ? "testerUsers" : "users";
+    : leadsMode
+      ? "People who registered or enquired but have not started a trial or paid access."
+    : trialsMode
+      ? "People who actually entered the trial flow, separate from fresh leads."
+    : gatewayTitle
+      ? `CRM-style user management for ${gatewayTitle} paying users with billing, access, course, and account controls.`
+    : mobileMode
+      ? `Learners seen in the ${platformTitle} app, with their latest device, OS, app build, activity, subscription, and course data.`
+    : "All non-test learner records with subscription status, verification health, engagement, and course progress.";
+  const pageKey = platformFilter === "ios" ? "iosUsers" : platformFilter === "android" ? "androidUsers" : testerMode ? "testerUsers" : leadsMode ? "leads" : trialsMode ? "trialLearners" : gatewayFilter === "phonepe" ? "phonePeUsers" : gatewayFilter === "razorpay" ? "razorpayUsers" : "users";
   const [page, setPage] = useState(1);
   const [deletingId, setDeletingId] = useState(null);
   const [users, setUsers] = useState([]);
@@ -398,6 +497,7 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
   const [presenceStatus, setPresenceStatus] = useState("all");
   const [sort, setSort] = useState("newest");
   const [segment, setSegment] = useState("all");
+  const [dateRange, setDateRange] = useState(() => defaultDateRange("allTime"));
   const [openIds, setOpenIds] = useState(new Set());
   const [selectedUser, setSelectedUser] = useState(null);
   const [drawerTab, setDrawerTab] = useState("Overview");
@@ -413,11 +513,31 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
   const [subscriptionDialog, setSubscriptionDialog] = useState(null);
   const [drawerActivity, setDrawerActivity] = useState({});
   const [drawerCertificates, setDrawerCertificates] = useState({});
-  useViewportLock(Boolean(courseDialog || subscriptionDialog));
+  useViewportLock(Boolean(courseDialog || subscriptionDialog || selectedUser));
   const [purchaseHistories, setPurchaseHistories] = useState({});
   const [purchaseOpenIds, setPurchaseOpenIds] = useState(new Set());
   const deferredQuery = useDeferredValue(query);
-  const totalAudienceCount = users.filter((user) => testerMode ? user.isTester : !user.isTester).length;
+  const matchesGatewayFilter = (user) => {
+    if (!gatewayFilter) return true;
+    return String(billing(user).gateway || "").trim().toLowerCase() === gatewayFilter;
+  };
+  const isGatewayPayingUser = (user) => {
+    if (!gatewayFilter) return true;
+    const summary = billing(user);
+    return matchesGatewayFilter(user) && (
+      ["active", "subscribed"].includes(effectiveSubscriptionStatus(user))
+      || Boolean(summary.inGracePeriod)
+      || Number(summary.amount || 0) > 0
+    );
+  };
+  const matchesAudienceMode = (user) => {
+    if (testerMode) return Boolean(user.isTester);
+    if (user.isTester) return false;
+    if (leadsMode) return isLeadUser(user);
+    if (trialsMode) return hasTrialHistory(user);
+    return true;
+  };
+  const totalAudienceCount = users.filter((user) => matchesAudienceMode(user) && isGatewayPayingUser(user)).length;
 
   async function loadUsers({ silent = false } = {}) {
     if (!requireAdmin()) return;
@@ -427,7 +547,7 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
     }
     try {
       const [rows, courseRows] = await Promise.all([
-        adminJson(`/api/admin/user-management${testerMode ? "?audience=testers" : ""}`, {}, "Unable to load users."),
+        adminJson(`/api/admin/user-management${platformFilter ? `?platform=${encodeURIComponent(platformFilter)}` : testerMode ? "?audience=testers" : ""}`, {}, "Unable to load users."),
         adminJson("/api/admin/courses?summary=1", {}, "Unable to load courses."),
       ]);
       setUsers(Array.isArray(rows) ? rows : []);
@@ -446,19 +566,21 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
     const initialQuery = params.get("q");
     if (initialQuery) setQuery(initialQuery);
     const initialStatus = params.get("subscription");
-    if (["active", "subscribed", "1rs trial", "trial", "none", "cancelled", "expired"].includes(initialStatus)) setStatus(initialStatus);
+    if (["active", "subscribed", "1rs trial", "trial", "none", "cancelled", "expired", "grace"].includes(initialStatus)) setStatus(initialStatus);
     loadUsers();
     const presenceRefresh = window.setInterval(() => loadUsers({ silent: true }), 30000);
     return () => window.clearInterval(presenceRefresh);
-  }, [pageTitle, testerMode]);
+  }, [pageTitle, testerMode, platformFilter]);
 
   const filteredUsers = useMemo(() => {
-    const audienceUsers = users.filter((user) => testerMode ? user.isTester : !user.isTester);
+    const audienceUsers = users.filter((user) => matchesAudienceMode(user) && isGatewayPayingUser(user));
     const rows = audienceUsers.filter((user) => {
-      const matchesStatus = status === "all" || user.subscriptionStatus === status || (status === "expired" && isTrialExpired(user));
+      const effectiveStatus = effectiveSubscriptionStatus(user);
+      const matchesStatus = status === "all" || effectiveStatus === status || (status === "expired" && isTrialExpired(user)) || (status === "grace" && billing(user).inGracePeriod);
       const matchesAccount = accountStatus === "all" || (accountStatus === "active" ? user.isActive : !user.isActive);
       const matchesPresence = presenceStatus === "all" || (presenceStatus === "online" ? user.presence?.isOnline : !user.presence?.isOnline);
-      return matchesStatus && matchesAccount && matchesPresence && matchesSearch(user, deferredQuery) && matchesSegment(user, segment);
+      const matchesDate = dateInRange(user.createdAt, dateRange);
+      return matchesStatus && matchesAccount && matchesPresence && matchesDate && matchesSearch(user, deferredQuery) && matchesSegment(user, segment);
     });
 
     return rows.sort((a, b) => {
@@ -468,9 +590,9 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
       if (sort === "name") return String(a.fullName || a.email || "").localeCompare(String(b.fullName || b.email || ""));
       return new Date(b.createdAt || 0) - new Date(a.createdAt || 0);
     });
-  }, [users, deferredQuery, status, accountStatus, presenceStatus, sort, segment, testerMode]);
+  }, [users, deferredQuery, status, accountStatus, presenceStatus, sort, segment, testerMode, leadsMode, trialsMode, dateRange, gatewayFilter]);
 
-  useEffect(() => { setPage(1); }, [deferredQuery, status, accountStatus, presenceStatus, sort, segment]);
+  useEffect(() => { setPage(1); }, [deferredQuery, status, accountStatus, presenceStatus, sort, segment, dateRange]);
 
   function updateCreateLearner(field, value) {
     setCreateLearner((current) => ({ ...current, [field]: value }));
@@ -508,24 +630,40 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
     const totalWatchMinutes = filteredUsers.reduce((sum, user) => sum + watchMinutes(user), 0);
     const activeUsers = filteredUsers.filter((user) => user.isActive).length;
     const onlineUsers = filteredUsers.filter((user) => user.presence?.isOnline).length;
-    const subscribedUsers = filteredUsers.filter((user) => ["active", "subscribed"].includes(user.subscriptionStatus)).length;
-    const mandateOnUsers = filteredUsers.filter((user) => String(billing(user).mandateStatus || "").toLowerCase() === "active").length;
-    const mandateCancelledUsers = filteredUsers.filter((user) => ["cancelled", "expired", "halted"].includes(String(billing(user).mandateStatus || "").toLowerCase())).length;
+    const subscribedUsers = filteredUsers.filter((user) => ["active", "subscribed"].includes(effectiveSubscriptionStatus(user))).length;
+    const graceUsers = filteredUsers.filter((user) => billing(user).inGracePeriod).length;
+    const autoRenewOnUsers = filteredUsers.filter((user) => billing(user).autoRenewEnabled).length;
+    const autoRenewOffUsers = filteredUsers.filter((user) => billing(user).gateway && !billing(user).autoRenewEnabled).length;
     const complete = filteredUsers.reduce((sum, user) => sum + completedCourses(user), 0);
+    const pushEnabledUsers = filteredUsers.filter((user) => user.mobileSession?.pushEnabled).length;
+    const activeMobileSessions = filteredUsers.reduce((sum, user) => sum + Number(user.mobileSession?.activeSessionCount || 0), 0);
+    const appVersions = new Set(filteredUsers.map((user) => user.mobileSession?.appVersion).filter(Boolean));
     const usersWithAge = filteredUsers.filter((user) => user.age != null && Number(user.age) > 0 && Number.isFinite(Number(user.age)));
     const averageAge = usersWithAge.length ? Math.round(usersWithAge.reduce((sum, user) => sum + Number(user.age || 0), 0) / usersWithAge.length) : null;
+    if (mobileMode) return [
+      [`${platformTitle} users`, formatNumber(filteredUsers.length)],
+      ["Enabled Accounts", formatNumber(activeUsers)],
+      ["Online Now", formatNumber(onlineUsers)],
+      ["Push Enabled", formatNumber(pushEnabledUsers)],
+      ["Active App Sessions", formatNumber(activeMobileSessions)],
+      ["App Versions", formatNumber(appVersions.size)],
+      ["Paid Subscribers", formatNumber(subscribedUsers)],
+      ["Watch Time", formatWatchDuration(totalWatchMinutes)],
+      ["Progress Courses", `${formatNumber(totalProgressCourses)} / ${formatNumber(complete)}`],
+    ];
     return [
-      ["Users", formatNumber(filteredUsers.length)],
+      [leadsMode ? "Leads" : trialsMode ? "Trial learners" : "Users", formatNumber(filteredUsers.length)],
       ["Enabled Accounts", formatNumber(activeUsers)],
       ["Online Now", formatNumber(onlineUsers)],
       ["Paid Subscribers", formatNumber(subscribedUsers)],
-      ["Mandate On", formatNumber(mandateOnUsers)],
-      ["Mandate Cancelled", formatNumber(mandateCancelledUsers)],
+      ["Grace Period", formatNumber(graceUsers)],
+      ["Auto-renew On", formatNumber(autoRenewOnUsers)],
+      ["Auto-renew Off", formatNumber(autoRenewOffUsers)],
       ["Watch Time", formatWatchDuration(totalWatchMinutes)],
       ["Average Age", averageAge ? `${formatNumber(averageAge)} years` : "No age"],
       ["Progress Courses", `${formatNumber(totalProgressCourses)} / ${formatNumber(complete)}`],
     ];
-  }, [filteredUsers]);
+  }, [filteredUsers, mobileMode, platformTitle]);
 
   async function toggleOpen(userId) {
     setOpenIds((current) => {
@@ -631,7 +769,8 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
   }
 
   function openSubscriptionDialog(user) {
-    const status = ["active", "subscribed"].includes(user.subscriptionStatus) ? "subscribed" : ["trial", "1rs trial"].includes(user.subscriptionStatus) ? "trial" : "none";
+    const effectiveStatus = effectiveSubscriptionStatus(user);
+    const status = ["active", "subscribed"].includes(effectiveStatus) ? "subscribed" : ["trial", "1rs trial"].includes(effectiveStatus) ? "trial" : "none";
     setSubscriptionDialog({ user, status, durationDays: status === "trial" ? 1 : 30, reason: "Admin subscription update", error: "" });
   }
 
@@ -841,7 +980,7 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
       setMessage("No visible users to export.");
       return;
     }
-    const headers = ["User ID", "Name", "Email", "Mobile", "Lifecycle", "Subscription", "Gateway", "Mandate", "Provider Status", "Subscription Started", "Trial Started", "Trial Ends", "Next Billing", "Cancelled At", "Cancel Reason", "Mobile Verified", "Email Verified", "Gender", "Age", "Avatar", "Marketing Opt-in", "Registered At", "Last Login", "Courses", "Completed", "Average Progress", "Watch Minutes", "Watched Videos"];
+    const headers = ["User ID", "Name", "Email", "Mobile", "Lifecycle", "Subscription", "Gateway", "Billing Authorization", "Provider Status", "Product ID", "Base Plan", "Offer ID", "Provider Order ID", "Last Provider Verification", "Subscription Started", "Trial Started", "Trial Ends", "Next Billing", "Cancelled At", "Cancel Reason", "Mobile Verified", "Email Verified", "Gender", "Age", "Avatar", "Marketing Opt-in", "Registered At", "Last Login", "Courses", "Completed", "Average Progress", "Watch Minutes", "Watched Videos", ...(mobileMode ? ["App Platform", "Device Name", "Device Model", "OS Version", "App Version", "App Build", "First App Session", "Last App Session", "Session Count", "Active Session Count", "Push Enabled"] : [])];
     const csvRows = [
       headers.map(csvEscape).join(","),
       ...filteredUsers.map((user) => [
@@ -854,6 +993,11 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
         billingGatewayLabel(user),
         mandateLabel(user),
         billing(user).providerStatus || billing(user).billingPhase || "",
+        billing(user).productId || "",
+        billing(user).basePlanId || "",
+        billing(user).offerId || "",
+        billing(user).providerOrderId || "",
+        billingDate(billing(user).lastVerifiedAt),
         billingDate(billing(user).subscriptionStartedAt),
         billingDate(billing(user).trialStartedAt),
         billingDate(billing(user).trialExpiresAt),
@@ -873,6 +1017,19 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
         `${progressAverage(user)}%`,
         watchMinutes(user),
         Number(user.watchSummary?.watchedVideos || 0),
+        ...(mobileMode ? [
+          user.mobileSession?.platform || platformFilter,
+          user.mobileSession?.deviceName || "",
+          user.mobileSession?.deviceModel || "",
+          user.mobileSession?.osVersion || "",
+          user.mobileSession?.appVersion || "",
+          user.mobileSession?.appBuild || "",
+          formatDateTime(user.mobileSession?.firstSeenAt),
+          formatDateTime(user.mobileSession?.lastSeenAt),
+          Number(user.mobileSession?.sessionCount || 0),
+          Number(user.mobileSession?.activeSessionCount || 0),
+          user.mobileSession?.pushEnabled ? "yes" : "no",
+        ] : []),
       ].map(csvEscape).join(",")),
     ];
 
@@ -880,7 +1037,7 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
     const url = URL.createObjectURL(blob);
     const link = document.createElement("a");
     link.href = url;
-    link.download = `${testerMode ? "edunex-test-accounts" : "edunex-users"}-${new Date().toISOString().slice(0, 10)}.csv`;
+    link.download = `${mobileMode ? `edunex-${platformFilter}-app-users` : testerMode ? "edunex-test-accounts" : leadsMode ? "edunex-leads" : trialsMode ? "edunex-trial-learners" : "edunex-users"}-${new Date().toISOString().slice(0, 10)}.csv`;
     link.click();
     URL.revokeObjectURL(url);
   }
@@ -894,31 +1051,30 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
       actions={<button className="toolbar-button" type="button" onClick={loadUsers} disabled={loading}>Refresh</button>}
     >
       <Message text={message} type={messageType} />
-      <AdminWrite><details className="create-learner-panel">
+      {!mobileMode ? <AdminWrite><details className="create-learner-panel">
         <summary><span>{testerMode ? "Create planted test account" : "Create learner ID"}</span><small>{testerMode ? "Add a maintained tester login for smoke checks, payment QA, and support reproduction." : "Add a learner manually and set initial access."}</small></summary>
         <form className="create-learner-form" onSubmit={submitCreateLearner}><AdminEditFields>
           <label><span>Full name</span><input value={createLearner.fullName} onChange={(event) => updateCreateLearner("fullName", event.target.value)} minLength="2" maxLength="120" required autoComplete="off" /></label>
           <label><span>Mobile number</span><input type="tel" value={createLearner.mobileNumber} onChange={(event) => updateCreateLearner("mobileNumber", event.target.value)} placeholder="9876543210" minLength="10" maxLength="18" required autoComplete="off" /></label>
-          <label><span>Email (optional)</span><input type="email" value={createLearner.email} onChange={(event) => updateCreateLearner("email", event.target.value)} maxLength="254" autoComplete="off" /></label>
           <label><span>Temporary password</span><input type="password" value={createLearner.password} onChange={(event) => updateCreateLearner("password", event.target.value)} minLength="8" maxLength="72" required autoComplete="new-password" /></label>
           {testerMode ? <label><span>Tester note</span><input value={createLearner.testerNotes} onChange={(event) => updateCreateLearner("testerNotes", event.target.value)} maxLength="500" placeholder="Purpose, owner, payment path, or fixture details" autoComplete="off" /></label> : null}
           <label><span>Purchased course (optional)</span><select value={createLearner.courseId} onChange={(event) => updateCreateLearner("courseId", event.target.value)}><option value="">No course yet</option>{courses.map((course) => <option value={course._id} key={course._id}>{course.title}</option>)}</select></label>
           {createLearner.courseId ? <label><span>Course access</span><select value={createLearner.courseAccessType} onChange={(event) => updateCreateLearner("courseAccessType", event.target.value)}><option value="trial">Trial</option><option value="yearly">Yearly (365 days)</option><option value="permanent">Permanent</option></select></label> : null}
           {createLearner.courseId && createLearner.courseAccessType === "trial" ? <label><span>Trial days</span><input type="number" min="1" max="365" value={createLearner.courseAccessDays} onChange={(event) => updateCreateLearner("courseAccessDays", event.target.value)} required /></label> : null}
           <label className="create-learner-check"><input type="checkbox" checked={createLearner.isMobileVerified} onChange={(event) => updateCreateLearner("isMobileVerified", event.target.checked)} /><span>Mobile verified</span></label>
-          <label className="create-learner-check"><input type="checkbox" checked={createLearner.isEmailVerified} disabled={!createLearner.email} onChange={(event) => updateCreateLearner("isEmailVerified", event.target.checked)} /><span>Email verified</span></label>
           <div className="create-learner-actions"><button className="toolbar-button primary" type="submit" disabled={creatingLearner}>{creatingLearner ? "Creating…" : testerMode ? "Create test account" : "Create learner ID"}</button>{createdLearnerId ? <output>Created ID: <strong>{createdLearnerId}</strong></output> : null}</div>
         </AdminEditFields></form>
-      </details></AdminWrite>
-      <DeletionRequests />
+      </details></AdminWrite> : null}
+      {!mobileMode ? <DeletionRequests /> : null}
 
       <form className="controls-panel" onSubmit={(event) => event.preventDefault()}>
         <div><label htmlFor="searchInput">Search</label><input id="searchInput" type="search" placeholder="Name, email, phone number, course" value={query} onChange={(event) => setQuery(event.target.value)} /></div>
-        <div><label htmlFor="statusFilter">Subscription status</label><select id="statusFilter" value={status} onChange={(event) => setStatus(event.target.value)}><option value="all">All subscriptions</option><option value="active">Active subscription</option><option value="subscribed">Subscribed</option><option value="1rs trial">₹1 trial</option><option value="trial">Trial</option><option value="none">No subscription</option><option value="cancelled">Cancelled</option><option value="expired">Expired</option></select></div>
+        <div><label>Joined date</label><AdminDateRangeFilter value={dateRange} onChange={setDateRange} label="Joined date" /></div>
+        <div><label htmlFor="statusFilter">Subscription status</label><select id="statusFilter" value={status} onChange={(event) => setStatus(event.target.value)}><option value="all">All subscriptions</option><option value="active">Active subscription</option><option value="subscribed">Subscribed</option><option value="1rs trial">₹1 trial</option><option value="trial">Trial</option><option value="grace">Grace period</option><option value="none">No subscription</option><option value="cancelled">Cancelled</option><option value="expired">Expired</option></select></div>
         <div><label htmlFor="accountFilter">Account access</label><select id="accountFilter" value={accountStatus} onChange={(event) => setAccountStatus(event.target.value)}><option value="all">All accounts</option><option value="active">Active accounts</option><option value="banned">Banned accounts</option></select></div>
         <div><label htmlFor="presenceFilter">User online status</label><select id="presenceFilter" value={presenceStatus} onChange={(event) => setPresenceStatus(event.target.value)}><option value="all">All users</option><option value="online">Online users</option><option value="offline">Offline users</option></select></div>
         <div><label htmlFor="sortFilter">Sort</label><select id="sortFilter" value={sort} onChange={(event) => setSort(event.target.value)}><option value="newest">Newest first</option><option value="watch">Highest watch time</option><option value="progress">Highest progress</option><option value="courses">Most courses</option><option value="name">Name A-Z</option></select></div>
-        <button className="toolbar-button" type="button" onClick={() => { setQuery(""); setStatus("all"); setAccountStatus("all"); setPresenceStatus("all"); setSort("newest"); setSegment("all"); }}>Clear</button>
+        <button className="toolbar-button" type="button" onClick={() => { setQuery(""); setStatus("all"); setAccountStatus("all"); setPresenceStatus("all"); setSort("newest"); setSegment("all"); setDateRange(defaultDateRange("allTime")); }}>Clear</button>
       </form>
 
       <div className="crm-segments" aria-label="CRM segments">
@@ -930,12 +1086,12 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
       </section>
 
       <div className="crm-results-bar">
-        <div><strong>{testerMode ? "Tester pipeline" : "Learner pipeline"}</strong><span>{formatNumber(filteredUsers.length)} shown from {formatNumber(totalAudienceCount)} total {testerMode ? "test accounts" : "learners"}</span></div>
+        <div><strong>{mobileMode ? `${platformTitle} app audience` : testerMode ? "Tester pipeline" : leadsMode ? "Lead pipeline" : trialsMode ? "Trial learner pipeline" : "Learner pipeline"}</strong><span>{formatNumber(filteredUsers.length)} shown from {formatNumber(totalAudienceCount)} total {mobileMode ? `${platformTitle} app users` : testerMode ? "test accounts" : leadsMode ? "leads" : trialsMode ? "trial learners" : "learners"}</span></div>
         <button className="toolbar-button" type="button" onClick={exportCsv} disabled={!filteredUsers.length}>Export CSV</button>
       </div>
 
       <section className="users-panel" aria-label="Users">
-        <div className="users-head"><span>{entityLabelTitle}</span><span>Status / subscription</span><span>Phone / email</span><span>Courses / watch time</span><span>Completion / dates</span><span>Actions</span></div>
+        <div className="users-head"><span>{entityLabelTitle}</span><span>Status / subscription</span><span>Phone / email</span><span>{mobileMode ? "Device / app" : "Courses / watch time"}</span><span>{mobileMode ? "App activity" : "Completion / dates"}</span><span>Actions</span></div>
         {loading ? <div className="loading-state">Loading users...</div> : null}
         {!loading && !filteredUsers.length ? <div className="empty-state">No users found.</div> : null}
         {!loading && visibleUsers.map((user) => {
@@ -952,14 +1108,14 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
                 <div className="crm-contact-cell"><div className="crm-avatar" aria-hidden="true">{initials(user)}</div><div><strong>{user.fullName || entityLabelTitle}</strong><span className={`presence-status ${user.presence?.isOnline ? "is-online" : "is-offline"}`}><i aria-hidden="true" />{presenceLabel(user)}</span><span>ID {user._id || "No ID"}</span></div></div>
                 <div><strong>{user.deletedAt ? "In Trash" : user.isActive === false ? "Banned account" : lifecycleLabel(user)}</strong><span><span className={`badge ${user.deletedAt || user.isActive === false ? "bad" : statusBadgeClass(statusValue)}`}>{user.deletedAt ? "trashed" : user.isActive === false ? "banned" : statusValue}</span> <span className={`badge ${mandateBadgeClass(user)}`}>{mandateLabel(user)}</span></span><span>{user.deletedAt ? `Deleted ${formatDate(user.deletedAt)}` : billingOneLine(user)}</span></div>
                 <div><strong>{formatMobile(user.mobileNumber)}</strong><span>{user.email || "No email"}</span></div>
-                <div className="crm-engagement-cell"><strong>{engagementLabel(user)}</strong><div className="mini-stats"><span className="pill">{formatNumber(summaryData.totalCourses)} courses</span><span className="pill">{formatNumber(summaryData.completedCourses)} done</span><span className="pill">{formatWatchDuration(watchMinutes(user))}</span></div></div>
-                <div className="crm-engagement-cell"><strong>{formatNumber(average)}% completion</strong><div className="progress-meter" aria-hidden="true"><div className="progress-fill" style={{ width: `${average}%` }} /></div><span>Joined {formatDateTime(user.createdAt)} · Last {formatDate(user.lastActiveAt || watch.lastWatchedAt)}</span></div>
+                {mobileMode ? <div className="crm-engagement-cell"><strong>{user.mobileSession?.deviceModel || user.mobileSession?.deviceName || `${platformTitle} device`}</strong><div className="mini-stats"><span className="pill">{platformTitle} {user.mobileSession?.osVersion || "OS unknown"}</span><span className="pill">App {user.mobileSession?.appVersion || "unknown"}{user.mobileSession?.appBuild ? ` (${user.mobileSession.appBuild})` : ""}</span><span className="pill">{user.mobileSession?.pushEnabled ? "Push on" : "Push not recorded"}</span></div></div> : <div className="crm-engagement-cell"><strong>{engagementLabel(user)}</strong><div className="mini-stats"><span className="pill">{formatNumber(summaryData.totalCourses)} courses</span><span className="pill">{formatNumber(summaryData.completedCourses)} done</span><span className="pill">{formatWatchDuration(watchMinutes(user))}</span></div></div>}
+                {mobileMode ? <div className="crm-engagement-cell"><strong>{user.presence?.isOnline ? "Active now" : `Last ${formatDateTime(user.mobileSession?.lastSeenAt)}`}</strong><div className="mini-stats"><span className="pill">{formatNumber(user.mobileSession?.sessionCount)} sessions</span><span className="pill">{formatNumber(user.mobileSession?.activeSessionCount)} active</span><span className="pill">{formatNumber(average)}% progress</span></div><span>First seen {formatDateTime(user.mobileSession?.firstSeenAt)}</span></div> : <div className="crm-engagement-cell"><strong>{formatNumber(average)}% completion</strong><div className="progress-meter" aria-hidden="true"><div className="progress-fill" style={{ width: `${average}%` }} /></div><span>Joined {formatDateTime(user.createdAt)} · Last {formatDate(user.lastActiveAt || watch.lastWatchedAt)}</span></div>}
                 <div className="row-actions"><button className="action-button" type="button" onClick={() => openDrawer(user)}>View</button><button className="action-button" type="button" aria-expanded={isOpen} onClick={() => toggleOpen(user._id)}>{isOpen ? "Close" : "Manage"}</button><button className="action-button" type="button" aria-expanded={isPurchaseOpen} onClick={() => togglePurchaseHistory(user)}>{isPurchaseOpen ? "Close history" : "Purchase history"}</button>{user.deletedAt ? <><AdminWrite><button className="action-button primary" type="button" disabled={Boolean(updatingId) || Boolean(deletingId)} onClick={() => restoreUser(user)}>{updatingId === user._id ? "Restoring…" : "Restore"}</button></AdminWrite><AdminWrite><button className="action-button danger" type="button" disabled={Boolean(deletingId) || Boolean(updatingId)} onClick={() => deletePermanently(user)}>{deletingId === user._id ? "Deleting…" : "Delete permanently"}</button></AdminWrite></> : <><AdminWrite><button className="action-button primary" type="button" disabled={Boolean(updatingId)} onClick={() => changeTesterStatus(user)}>{updatingId === user._id ? "Updating…" : user.isTester ? "Remove tester" : "Make tester"}</button></AdminWrite><AdminWrite><button className="action-button" type="button" disabled={Boolean(updatingId)} onClick={() => resetUserPassword(user)}>{updatingId === user._id ? "Updating…" : "Set password"}</button></AdminWrite><AdminWrite><button className={`action-button ${user.isActive === false ? "success" : "danger"}`} type="button" disabled={Boolean(updatingId)} onClick={() => changeAccountAccess(user)}>{updatingId === user._id ? "Updating…" : user.isActive === false ? "Unban" : "Ban"}</button></AdminWrite><AdminWrite><button className="action-button danger" type="button" disabled={Boolean(deletingId) || Boolean(updatingId)} onClick={() => moveToTrash(user)}>{deletingId === user._id ? "Moving…" : "Move to Trash"}</button></AdminWrite></>}</div>
               </div>
               {isOpen ? (
                 <div className="progress-panel">
                   <div className="crm-detail-grid">
-                    <DetailStat label="Gender" value={formatGender(user.gender)} /><DetailStat label="Age" value={formatAge(user.age)} /><DetailStat label="Gateway" value={billingGatewayLabel(user)} /><DetailStat label="Mandate" value={mandateLabel(user)} /><DetailStat label="Subscription started" value={billingDate(billing(user).subscriptionStartedAt)} /><DetailStat label="Next billing" value={billingDate(billing(user).nextBillingAt)} /><DetailStat label="Cancelled at" value={billingDate(billing(user).cancelledAt)} /><DetailStat label="Provider status" value={billing(user).providerStatus || billing(user).billingPhase || "Not recorded"} /><DetailStat label="Courses started" value={formatNumber(summaryData.totalCourses)} /><DetailStat label="Completed courses" value={formatNumber(summaryData.completedCourses)} /><DetailStat label="Average progress" value={`${formatNumber(summaryData.averageProgress)}%`} /><DetailStat label="Watch time" value={formatWatchDuration(watchMinutes(user))} /><DetailStat label="Watched videos" value={formatNumber(watch.watchedVideos)} /><DetailStat label="Last watched" value={formatDate(watch.lastWatchedAt)} /><DetailStat label="Last login" value={formatDateTime(user.lastLoginAt)} /><DetailStat label="Last IP address" value={user.networkSummary?.ipAddress || "Not recorded"} /><DetailStat label="IP recorded" value={user.networkSummary?.recordedAt ? formatDateTime(user.networkSummary.recordedAt) : "Not recorded"} /><DetailStat label="Login platform" value={user.networkSummary?.platform || "Not recorded"} /><DetailStat label="Login count" value={formatNumber(user.loginCount)} /><DetailStat label={accessEndLabel(user)} value={accessEndDate(user)} /><DetailStat label="User ID" value={user._id || "No ID"} />
+                    {mobileMode ? <><DetailStat label="Mobile platform" value={user.mobileSession?.platform?.toUpperCase() || platformTitle} /><DetailStat label="Device" value={user.mobileSession?.deviceModel || user.mobileSession?.deviceName || "Not recorded"} /><DetailStat label="OS version" value={user.mobileSession?.osVersion || "Not recorded"} /><DetailStat label="App version" value={user.mobileSession?.appVersion ? `${user.mobileSession.appVersion}${user.mobileSession.appBuild ? ` (${user.mobileSession.appBuild})` : ""}` : "Not recorded"} /><DetailStat label="First app session" value={user.mobileSession?.firstSeenAt ? formatDateTime(user.mobileSession.firstSeenAt) : "Not recorded"} /><DetailStat label="Last app session" value={user.mobileSession?.lastSeenAt ? formatDateTime(user.mobileSession.lastSeenAt) : "Not recorded"} /><DetailStat label="App sessions" value={formatNumber(user.mobileSession?.sessionCount)} /><DetailStat label="Push enabled" value={user.mobileSession?.pushEnabled ? "Yes" : "No"} /></> : null}<DetailStat label="Gender" value={formatGender(user.gender)} /><DetailStat label="Age" value={formatAge(user.age)} /><DetailStat label="Gateway" value={billingGatewayLabel(user)} /><DetailStat label={billingAuthorizationTitle(user)} value={mandateLabel(user)} /><DetailStat label="Subscription started" value={billingDate(billing(user).subscriptionStartedAt)} /><DetailStat label="Next billing" value={billingDate(billing(user).nextBillingAt)} /><DetailStat label="Cancelled at" value={billingDate(billing(user).cancelledAt)} /><DetailStat label="Provider status" value={billing(user).providerStatus || billing(user).billingPhase || "Not recorded"} /><DetailStat label="Product" value={billing(user).productId || "Not recorded"} /><DetailStat label="Base plan" value={billing(user).basePlanId || "Not recorded"} /><DetailStat label="Offer" value={billing(user).offerId || "Not recorded"} /><DetailStat label="Provider order" value={billing(user).providerOrderId || "Not recorded"} /><DetailStat label="Last provider verification" value={billingDate(billing(user).lastVerifiedAt)} /><DetailStat label="Courses started" value={formatNumber(summaryData.totalCourses)} /><DetailStat label="Completed courses" value={formatNumber(summaryData.completedCourses)} /><DetailStat label="Average progress" value={`${formatNumber(summaryData.averageProgress)}%`} /><DetailStat label="Watch time" value={formatWatchDuration(watchMinutes(user))} /><DetailStat label="Watched videos" value={formatNumber(watch.watchedVideos)} /><DetailStat label="Last watched" value={formatDate(watch.lastWatchedAt)} /><DetailStat label="Last login" value={formatDateTime(user.lastLoginAt)} /><DetailStat label="Last IP address" value={user.networkSummary?.ipAddress || "Not recorded"} /><DetailStat label="IP recorded" value={user.networkSummary?.recordedAt ? formatDateTime(user.networkSummary.recordedAt) : "Not recorded"} /><DetailStat label="Login platform" value={user.networkSummary?.platform || "Not recorded"} /><DetailStat label="Login count" value={formatNumber(user.loginCount)} /><DetailStat label={accessEndLabel(user)} value={accessEndDate(user)} /><DetailStat label="User ID" value={user._id || "No ID"} />
                   </div>
                   <RegistrationDetails user={user} />
                   {user.banReason ? <div className="admin-alert bad"><strong>Ban reason</strong><span>{user.banReason}</span></div> : null}
@@ -980,12 +1136,12 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
       </section>
       <nav className="crm-results-bar" aria-label="Learner pages">
         <button className="toolbar-button" disabled={currentPage <= 1 || loading} onClick={() => setPage(currentPage - 1)}>Previous</button>
-        <span aria-live="polite">Page {currentPage} of {pageCount} · 25 {testerMode ? "test accounts" : "learners"} per page</span>
+        <span aria-live="polite">Page {currentPage} of {pageCount} · 25 {testerMode ? "test accounts" : leadsMode ? "leads" : trialsMode ? "trial learners" : "learners"} per page</span>
         <button className="toolbar-button" disabled={currentPage >= pageCount || loading} onClick={() => setPage(currentPage + 1)}>Next</button>
       </nav>
-      <LearnerDetailDrawer activity={drawerActivity[selectedUser?._id]} certificates={drawerCertificates[selectedUser?._id]} onSubscription={openSubscriptionDialog} onAccess={changeAccountAccess} onTesterStatus={changeTesterStatus} onPasswordReset={resetUserPassword} busy={Boolean(updatingId)} user={selectedUser} courses={courses} tab={drawerTab} setTab={setDrawerTab} onClose={() => setSelectedUser(null)} purchaseHistory={selectedUser ? (purchaseHistories[String(selectedUser._id)] || { user: selectedUser, loading: false, error: "", orders: [], courseChanges: [] }) : null} />
+      {selectedUser && typeof document !== "undefined" ? createPortal(<div className="learner-detail-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget) setSelectedUser(null); }}><LearnerDetailDrawer activity={drawerActivity[selectedUser?._id]} certificates={drawerCertificates[selectedUser?._id]} onSubscription={openSubscriptionDialog} onAccess={changeAccountAccess} onTesterStatus={changeTesterStatus} onPasswordReset={resetUserPassword} busy={Boolean(updatingId)} user={selectedUser} courses={courses} tab={drawerTab} setTab={setDrawerTab} onClose={() => setSelectedUser(null)} purchaseHistory={purchaseHistories[String(selectedUser._id)] || { user: selectedUser, loading: false, error: "", orders: [], courseChanges: [] }} /></div>, document.body) : null}
 
-      {subscriptionDialog ? <div className="course-access-backdrop">
+      {subscriptionDialog && typeof document !== "undefined" ? createPortal(<div className="course-access-backdrop">
         <form className="course-access-dialog" role="dialog" aria-modal="true" aria-labelledby="subscription-dialog-title" style={{ maxHeight: "calc(100dvh - 48px)", overflowY: "auto" }} onSubmit={saveSubscription}><AdminEditFields disabled={Boolean(updatingId)}>
           <h2 id="subscription-dialog-title">Update subscription</h2>
           <p>{subscriptionDialog.user.fullName || entityLabelTitle}</p>
@@ -998,8 +1154,8 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
           {subscriptionDialog.error ? <p role="alert">{subscriptionDialog.error}</p> : null}
           <div className="course-access-dialog-actions"><button className="toolbar-button" type="button" disabled={Boolean(updatingId)} onClick={() => setSubscriptionDialog(null)}>Cancel</button><button className="action-button primary" type="submit" disabled={Boolean(updatingId)}>{updatingId ? "Saving…" : "Save subscription"}</button></div>
         </AdminEditFields></form>
-      </div> : null}
-      {courseDialog ? <div className="course-access-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !updatingId) setCourseDialog(null); }}>
+      </div>, document.body) : null}
+      {courseDialog && typeof document !== "undefined" ? createPortal(<div className="course-access-backdrop" role="presentation" onMouseDown={(event) => { if (event.target === event.currentTarget && !updatingId) setCourseDialog(null); }}>
         <form className="course-access-dialog" role="dialog" aria-modal="true" aria-labelledby="course-access-title" onSubmit={submitCourseAccess}><AdminEditFields>
           <div className="course-access-dialog-head"><div><span>Course ownership</span><h2 id="course-access-title">{courseDialog.action === "grant" ? "Add purchased course" : "Remove purchased course"}</h2></div><button type="button" aria-label="Close" disabled={Boolean(updatingId)} onClick={() => setCourseDialog(null)}>×</button></div>
           <p>Choose a course for <strong>{courseDialog.user.fullName || formatMobile(courseDialog.user.mobileNumber) || `this ${entityLabel}`}</strong>.</p>
@@ -1009,7 +1165,7 @@ export function AdminUsersPage({ audience = "learners" } = {}) {
           <label><span>Audit reason</span><textarea rows="3" maxLength="500" required value={courseDialog.reason} onChange={(event) => setCourseDialog((current) => ({ ...current, reason: event.target.value }))} /></label>
           <div className="course-access-dialog-actions"><button className="toolbar-button" type="button" disabled={Boolean(updatingId)} onClick={() => setCourseDialog(null)}>Cancel</button><button className={`action-button ${courseDialog.action === "grant" ? "primary" : "danger"}`} type="submit" disabled={Boolean(updatingId) || !courseDialog.reason.trim()}>{updatingId ? "Saving…" : courseDialog.action === "grant" ? "Add course" : "Remove course"}</button></div>
         </AdminEditFields></form>
-      </div> : null}
+      </div>, document.body) : null}
 
     </AdminShell>
   );

@@ -8,11 +8,23 @@ const Certificate = require('../models/Certificate');
 const CourseProgress = require('../models/CourseProgress');
 const User = require('../models/User');
 const Subscription = require('../models/Subscription');
+const AppleSubscription = require('../models/AppleSubscription');
+const GooglePlaySubscription = require('../models/GooglePlaySubscription');
 const AnalyticsEvent = require('../models/AnalyticsEvent');
-const { resolveSubscriptionAccess } = require('./subscriptionAccess');
+const { resolveAllSubscriptionAccess } = require('./subscriptionAccess');
 const { activeCourseEntitlement } = require('./courseAccess');
+const { isTrialUnlockedCourse } = require('../middleware/checkSubscription');
+const featureSettings = require('./adminFeatureSettings');
 const rules = require('./completionRules');
 const fail = (message,statusCode=400) => Object.assign(new Error(message),{statusCode});
+async function getFeatureSettings() {
+  if (typeof featureSettings.getSettings === 'function') return featureSettings.getSettings();
+  return { certificationEnabled: true, progressBarEnabled: true };
+}
+async function certificationIsEnabled() {
+  if (typeof featureSettings.certificationIsEnabled === 'function') return featureSettings.certificationIsEnabled();
+  return (await getFeatureSettings()).certificationEnabled !== false;
+}
 async function context(user, courseId) {
   if(!mongoose.Types.ObjectId.isValid(courseId)) throw fail('Invalid course id');
   const course = await Course.findOne({_id:courseId,status:'published'}).select('-thumbnail -thumbnailHorizontal -thumbnailVertical -videos.thumbnail').lean();
@@ -22,16 +34,39 @@ async function context(user, courseId) {
 }
 async function access(user, courseId = null) {
   if (activeCourseEntitlement(user,courseId)) return;
-  const sub=await Subscription.findOne({user:user._id}).lean();
-  if(!resolveSubscriptionAccess(sub,user).active) throw fail('An active learning entitlement is required.',403);
+  const [sub, apple, google] = await Promise.all([
+    Subscription.findOne({user:user._id}).lean(),
+    AppleSubscription.findOne({user:user._id}).lean(),
+    GooglePlaySubscription.findOne({user:user._id}).lean(),
+  ]);
+  const resolvedAccess = resolveAllSubscriptionAccess(sub,apple,google,user);
+  if(!resolvedAccess.active) throw fail('An active learning entitlement is required.',403);
+  if(resolvedAccess.status === 'trial' && !resolvedAccess.grace && courseId) {
+    if(!(await isTrialUnlockedCourse(courseId))) throw fail('This course unlocks after AutoPay starts or after an upfront purchase.',403);
+  }
 }
 async function state(user, ctx) {
   const userId=String(user._id), courseId=String(ctx.course._id);
   const [rows,assessment] = await Promise.all([Learning.find({userId,courseId,version:ctx.version}).lean(),Assessment.findById(rules.identity(userId,courseId,ctx.version)).lean()]);
-  return { ...rules.eligibility({...ctx,rows,user,assessment}), courseId, courseTitle:ctx.course.title, version:ctx.version };
+  const eligibility = rules.eligibility({...ctx,rows,user,assessment});
+  const settings = await getFeatureSettings();
+  const certificationEnabled = settings.certificationEnabled !== false;
+  const progressBarEnabled = settings.progressBarEnabled !== false;
+  return {
+    ...eligibility,
+    eligible: certificationEnabled ? eligibility.eligible : false,
+    certificationEnabled,
+    progressBarEnabled,
+    watchMore: !certificationEnabled && eligibility.completedLessons === eligibility.totalLessons,
+    requirements: certificationEnabled ? eligibility.requirements : ['More learning is available. Continue with recommended lessons.'],
+    courseId,
+    courseTitle:ctx.course.title,
+    version:ctx.version,
+  };
 }
 function certificateView(c) { return {_id:String(c._id),certificateId:c.certificateId,courseId:c.courseId,courseTitle:c.courseTitle,courseVersion:c.courseVersion,userName:c.userName,learnerName:c.userName,issuedAt:c.issuedAt,status:c.status || 'active',totalLessons:c.totalLessons || 0,criteria:c.criteria}; }
 async function issue(user,ctx,status) {
+  if(status.certificationEnabled === false || !(await certificationIsEnabled())) return null;
   if(!status.eligible) return null;
   const key=rules.identity(user._id,ctx.course._id,ctx.version);
   const _id=new mongoose.Types.ObjectId(key.slice(0,24));
@@ -95,7 +130,7 @@ async function recordPlayback({ user,courseId,videoId,currentTime,duration,sessi
   }
   const video=ctx.videos[index];
   const _id=rules.identity(user._id,courseId,ctx.version,video.id);
-  let saved=false, previousCoverage=0, nextCoverage=0;
+  let saved=false, previousCoverage=0, nextCoverage=0, learningActivity=false;
   for(let attempt=0;attempt<4;attempt++) {
     let old=await Learning.findById(_id).lean();
     if(!old) {
@@ -103,20 +138,32 @@ async function recordPlayback({ user,courseId,videoId,currentTime,duration,sessi
       catch(e) { if(e.code!==11000) throw e; }
       old=await Learning.findById(_id).lean();
     }
-    const next=rules.heartbeat(old,{position:Number(currentTime),duration:video.duration,now:Date.now(),sessionId:String(sessionId || 'legacy')});
+    const sample={position:Number(currentTime),duration:video.duration,now:Date.now(),sessionId:String(sessionId || 'legacy')};
+    const next=rules.heartbeat(old,sample);
     const result=await Learning.updateOne({_id,revision:old.revision},{$set:next,$inc:{revision:1}});
-    if(result.modifiedCount) {saved=true;previousCoverage=rules.covered(old.intervals,video.duration);nextCoverage=rules.covered(next.intervals,video.duration);break;}
+    if(result.modifiedCount) {
+      saved=true;previousCoverage=rules.covered(old.intervals,video.duration);nextCoverage=rules.covered(next.intervals,video.duration);
+      // Apply the same playback checks with an empty coverage set to recognize
+      // valid rewatching too, without awarding duplicate course coverage.
+      learningActivity=rules.heartbeat({...old,intervals:[]},sample).intervals.length>0;
+      break;
+    }
   }
   if(!saved) throw fail('Progress changed concurrently. Retry the next update.',409);
   const status=await state(user,ctx);
   const progress=await sync(user,ctx,status,video.id);
   const events=[];
+  if(learningActivity)events.push('learning_day');
   if(previousCoverage<10 && nextCoverage>=10)events.push('video_start');
   if(previousCoverage/video.duration<0.9 && nextCoverage/video.duration>=0.9)events.push('video_complete');
   if(status.totalLessons>0 && status.completedLessons===status.totalLessons)events.push('course_complete');
+  const eventTime=new Date();
+  const activityDate=eventTime.toISOString().slice(0,10);
   for(const event of events) {
-    const eventId=new mongoose.Types.ObjectId(rules.identity(event,user._id,courseId,ctx.version,event==='course_complete'?'course':video.id).slice(0,24));
-    await AnalyticsEvent.updateOne({_id:eventId},{$setOnInsert:{event,userId:String(user._id),courseId:String(courseId),courseTitle:ctx.course.title,videoId:video.id,watchedSeconds:nextCoverage,durationSeconds:video.duration,date:new Date().toISOString().slice(0,10),createdAt:new Date()}},{upsert:true}).catch(()=>{});
+    const eventId=new mongoose.Types.ObjectId((event==='learning_day'
+      ? rules.identity(event,user._id,activityDate)
+      : rules.identity(event,user._id,courseId,ctx.version,event==='course_complete'?'course':video.id)).slice(0,24));
+    await AnalyticsEvent.updateOne({_id:eventId},{$setOnInsert:{event,userId:String(user._id),courseId:String(courseId),courseTitle:ctx.course.title,videoId:video.id,watchedSeconds:nextCoverage,durationSeconds:video.duration,date:activityDate,createdAt:eventTime}},{upsert:true}).catch(()=>{});
   }
   return {courseId:String(courseId),progress,eligibility:status,certificate:await issue(user,ctx,status)};
 }

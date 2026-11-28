@@ -1,58 +1,28 @@
 import { plainCourseDescription } from "./services/courseDescription";
 import { chatKey, readChat, updateChat } from "./courseAiCache";
 import { requestTutor } from "./services/aiClient";
-import { AI_CONSENT_POLICY_VERSION, isAiConsentCurrent } from "./services/aiConsent";
+import { manageAiConsent } from "./services/aiConsentPrompt";
 import { createNativeSession } from "./services/nativeSession";
+import { mobileSessionMetadata } from "./services/mobileSessionMetadata";
 import { createSecureSessionStorage } from "./services/secureSessionStorage";
+import { canFallbackToCloudFrontHlsDownload, requestPreparedCloudfrontDownload } from "./services/cloudfrontDownload";
 import {
   APPLE_SUBSCRIPTION_MANAGEMENT_URL,
   GOOGLE_PLAY_SUBSCRIPTION_MANAGEMENT_URL,
   canOpenExternalUrl,
 } from "./services/externalLinks";
+import { buildSkillomateVideoUrl, parseSkillomateAppLink } from "./services/appLinks";
 import { hasActivePremiumEntitlement } from "./services/subscriptions";
+import { subscriptionPresentation } from "./services/subscriptionPresentation";
+import { parseAiMarkdown } from "./services/aiMarkdown";
 import { useAppleSubscriptions } from "./services/useAppleSubscriptions";
 import { useGooglePlaySubscriptions } from "./services/useGooglePlaySubscriptions";
-import { LiquidTabCapsule, LensTabVisual } from "./LiquidNavLens";
-import { NativeBottomNav, hasNativeLiquidTabs } from "./NativeBottomNav";
-const { createCapsuleMotion, resistNavSlot, releaseNavSlot } = require("./capsuleMotion");
-const {
-  clampBackSwipe,
-  shouldCaptureBackSwipe,
-  shouldCompleteBackSwipe,
-  resolveRouteOrigin,
-} = require("./routeMotion");
-import {
-  ALL_COURSES_CACHE_KEY,
-  TOP_COURSES_CACHE_KEY,
-  peekCatalogCache,
-  readCatalogCache,
-  requestCatalogOnce,
-  writeCatalogCache,
-} from "./catalogCache";
-const { PRODUCTION_CATALOG_FALLBACK } = require("./productionCatalogFallback");
 
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import * as SecureStore from "expo-secure-store";
-import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { useWindowDimensions } from "react-native";
+import React, { useCallback, useContext, useEffect, useMemo, useRef, useState } from "react";
+import { useColorScheme, useWindowDimensions } from "react-native";
 import { Ionicons } from "@expo/vector-icons";
-import { BlurView } from "expo-blur";
-import PagerView from "react-native-pager-view";
-import Reanimated, {
-  cancelAnimation as cancelUiAnimation,
-  useAnimatedStyle,
-  useEvent,
-  useHandler,
-  useReducedMotion,
-  useSharedValue,
-  withSpring as withUiSpring,
-  withTiming as withUiTiming,
-} from "react-native-reanimated";
-import {
-  SafeAreaProvider,
-  SafeAreaView as SafeAreaContextView,
-  useSafeAreaInsets,
-} from "react-native-safe-area-context";
 import {
   ActivityIndicator,
   AccessibilityInfo,
@@ -69,6 +39,7 @@ import {
   Linking,
   LogBox,
   Modal,
+  NativeModules,
   PanResponder,
   Platform,
   Pressable,
@@ -83,6 +54,7 @@ import {
   View,
 } from "react-native";
 import { WebView } from "react-native-webview";
+import { SafeAreaView, useSafeAreaInsets } from "react-native-safe-area-context";
 import { useEventListener } from "expo";
 import * as ScreenCapture from "expo-screen-capture";
 import Constants from "expo-constants";
@@ -91,54 +63,23 @@ import * as Sharing from "expo-sharing";
 import * as FileSystem from "expo-file-system/legacy";
 import * as ImagePicker from "expo-image-picker";
 import * as ImageManipulator from "expo-image-manipulator";
-import { DOWNLOADS_STORAGE_KEY, downloadPath, prepareTemporaryDownloads } from "./downloadStorage";
+import { createLocalHlsProgressiveFile, DOWNLOADS_STORAGE_KEY, downloadDir, downloadManifestPath, downloadPath, prepareTemporaryDownloads, safeDownloadId, validateHlsDownloadBundle } from "./downloadStorage";
+import { createAccountDownloadScope } from "./services/accountDownloads";
+import { createProgressSaveQueue, PROGRESS_SAVE_ERROR } from "./services/progressSaveQueue";
+import { normalizeIndianMobileInput } from "./services/indianMobile";
+import { downloadPresentation } from "./services/downloadPresentation";
 import { useVideoPlayer, VideoView } from "expo-video";
 import {
   HOME_AI_FOUNDATIONS_CONTENT,
+  HOME_FILMMAKING_CONTENT,
   HOME_INFLUENCER_CONTENT,
   buildLessonTopics,
   resolveLessonNumbers,
   sortLessons,
+  sortLessonsByUploadTime,
 } from "./homeContentConfig";
 
-const {
-  clampRootTabProgress,
-  isPagerProgressSampleValid,
-  isPagerSelectionValid,
-  mapNavSlotToPagerProgress,
-  mapPagerProgressToNavSlot,
-} = require("./rootTabMotion");
-
-const AnimatedPagerView = Reanimated.createAnimatedComponent(PagerView);
-
-function SafeAreaView({ edges = ["top", "left", "right"], style, ...props }) {
-  const insets = useSafeAreaInsets();
-  const screenHeight = Dimensions.get("window").height;
-  const needsTopInset = Platform.OS === "ios" && edges.includes("top");
-  const minimumPortraitTopInset = screenHeight >= 700 ? 50 : 0;
-  const topCorrection = needsTopInset
-    ? Math.max(0, minimumPortraitTopInset - Math.max(0, Number(insets.top) || 0))
-    : 0;
-  return (
-    <SafeAreaContextView
-      edges={edges}
-      style={[style, topCorrection > 0 && { paddingTop: topCorrection }]}
-      {...props}
-    />
-  );
-}
-
-function useNativePagerScrollHandler(handlers, dependencies = []) {
-  const { context, doDependenciesDiffer } = useHandler(handlers, dependencies);
-  return useEvent(
-    event => {
-      "worklet";
-      if (event.eventName?.endsWith("onPageScroll")) handlers.onPageScroll?.(event, context);
-    },
-    ["onPageScroll"],
-    doDependenciesDiffer,
-  );
-}
+const AnimatedPressable = Animated.createAnimatedComponent(Pressable);
 
 const PLAYER_ORIGIN = "https://protected-video.local";
 
@@ -178,6 +119,7 @@ const AI_AVATAR_STORAGE_KEY = "skillomate_ai_avatar";
 const AI_NAME_STORAGE_PREFIX = "skillomate_ai_name";
 const AI_NAME_SETUP_STORAGE_PREFIX = "skillomate_ai_name_setup";
 const AI_CHAT_STORAGE_PREFIX = "skillomate_ai_chats";
+const SEARCH_HISTORY_STORAGE_KEY = "skillomate_recent_searches_v1";
 const DEFAULT_AI_ROBOT_ID = "nex";
 const DEFAULT_AI_NAME = "AI";
 const MAX_AI_CHAT_SESSIONS = 24;
@@ -199,14 +141,15 @@ function aiChatOwner(user) {
   return String(user?._id || user?.id || "guest");
 }
 
-function aiChatScope(mode, fixedCourse) {
+function aiChatScope(mode, fixedCourse, activeCourseHint) {
+  if (mode !== "course" && activeCourseHint) return `master:${aiChatScope("course", activeCourseHint)}`;
   if (mode !== "course") return "master";
   const courseKey = fixedCourse?._id || fixedCourse?.id || fixedCourse?.slug || fixedCourse?.title || "course";
   return `course:${String(courseKey).replace(/[^a-z0-9._:-]+/gi, "_")}`;
 }
 
-function aiChatStorageKey(user, mode, fixedCourse) {
-  return `${AI_CHAT_STORAGE_PREFIX}:${aiChatOwner(user)}:${aiChatScope(mode, fixedCourse)}`;
+function aiChatStorageKey(user, mode, fixedCourse, activeCourseHint) {
+  return `${AI_CHAT_STORAGE_PREFIX}:${aiChatOwner(user)}:${aiChatScope(mode, fixedCourse, activeCourseHint)}`;
 }
 
 function newAiChatId() {
@@ -238,6 +181,9 @@ function sanitizeAiChatMessage(message) {
     id: typeof message.id === "string" ? message.id.slice(0, 120) : null,
     content: message.content.slice(0, 4000),
     failed: Boolean(message.failed),
+    privateAccount: message.privateAccount === true,
+    provider: typeof message.provider === "string" ? message.provider : null,
+    outcome: message.outcome || null,
     createdAt: Number(message.createdAt || Date.now()),
   };
 }
@@ -310,14 +256,24 @@ const DEMO_AVATARS = Array.from({ length: 15 }, (_, index) => ({
   id: `a${index + 1}`,
   label: `Profile avatar ${index + 1}`,
 }));
-const HOME_FALLBACK_COURSES = PRODUCTION_CATALOG_FALLBACK;
+const HOME_FALLBACK_COURSES = [];
 const ANDROID_CLIPPED_SUBVIEWS = Platform.OS === "android";
 const ROOT_TAB_SWIPE_ENABLED = true;
-const ROOT_TAB_CHROME_ENABLED = Platform.OS !== "android";
-const ROOT_TAB_PAGE_GAP = Platform.OS === "android" ? 0 : 10;
-const ROOT_TAB_SWITCH_DURATION_MS = Platform.OS === "android" ? 165 : 210;
+// Keep root-tab paging visually consistent across iOS and Android.
+const ROOT_TAB_CHROME_ENABLED = false;
+const ROOT_TAB_PAGE_GAP = 0;
+const ROOT_TAB_SWIPE_THRESHOLD_RATIO = Platform.OS === "android" ? 0.13 : 0.12;
+const ROOT_TAB_SWIPE_MIN_DISTANCE = Platform.OS === "android" ? 38 : 42;
+const ROOT_TAB_SWIPE_MAX_DISTANCE = Platform.OS === "android" ? 78 : 84;
+const ROOT_TAB_SWIPE_FLICK_VELOCITY = Platform.OS === "android" ? 0.42 : 0.46;
+const ROOT_TAB_SWIPE_FLICK_DISTANCE = Platform.OS === "android" ? 18 : 20;
+const ROOT_TAB_SWIPE_SPRING = Platform.OS === "android"
+  ? { tension: 88, friction: 12 }
+  : { stiffness: 310, damping: 32, mass: 0.86, overshootClamping: true };
 const MIN_TOUCH_TARGET = Platform.OS === "ios" ? 44 : 48;
 const ANDROID_STATUS_BAR_INSET = Platform.OS === "android" ? (StatusBar.currentHeight || 0) : 0;
+const IOS_REELS_SAFE_TOP = Platform.OS === "ios" ? Math.max(54, Number(Constants.statusBarHeight) || 0) : 0;
+const IOS_REELS_SAFE_BOTTOM = Platform.OS === "ios" ? 26 : 0;
 
 if (__DEV__) {
   LogBox.ignoreLogs([
@@ -325,7 +281,7 @@ if (__DEV__) {
     "Don't know how to round that drawable",
     "StatusBarModule: Ignored status bar change",
   ]);
-  if (Platform.OS === "android") LogBox.ignoreAllLogs(true);
+  LogBox.ignoreAllLogs(true);
 }
 
 function sanitizeImageUrlForLog(url) {
@@ -350,9 +306,15 @@ function getGoogleDriveFileId(url) {
   return pathMatch?.[1] || queryMatch?.[1] || "";
 }
 
-function normalizeThumbnailUrl(url, width = 720) {
+function normalizeThumbnailUrl(url, width = 1600) {
   const value = String(url || "").trim();
   if (!value) return "";
+
+  // Bad catalogue metadata can put a video URL in an artwork field. Keep
+  // extensionless image endpoints, but never send known media files to Image.
+  let path = value.split(/[?#]/, 1)[0];
+  try { path = decodeURIComponent(path); } catch (_) {}
+  if (/\.(?:m3u8?|mpd|mp4|m4v|mov|webm|mkv|avi|ts|m4s|mp3|m4a|aac|wav|ogg)\/?$/i.test(path)) return "";
 
   const driveFileId = getGoogleDriveFileId(value);
   if (!driveFileId) return value.startsWith("/") && !value.startsWith("//") ? `${API_BASE}${value}` : value;
@@ -360,23 +322,18 @@ function normalizeThumbnailUrl(url, width = 720) {
   return `https://drive.google.com/thumbnail?id=${encodeURIComponent(driveFileId)}&sz=w${width}`;
 }
 
-function getThumbnailUrlCandidates(url, width = 720) {
+function getThumbnailUrlCandidates(url, width = 1600) {
   const rawUrl = String(url || "").trim();
   if (!rawUrl) return [];
 
   const normalizedUrl = normalizeThumbnailUrl(rawUrl, width);
+  if (!normalizedUrl) return [];
+  const candidates = [normalizedUrl];
   const imageHost = getImageHost(normalizedUrl).toLowerCase();
   const apiHost = getImageHost(API_BASE).toLowerCase();
-  const candidates = [];
 
   if (/^https?:\/\//i.test(normalizedUrl) && API_BASE && imageHost && imageHost !== apiHost) {
-    const optimizedProxy = `${API_BASE}/api/image-proxy?url=${encodeURIComponent(normalizedUrl)}&w=${width}&q=72`;
-    const alreadyOptimizedHost = /(?:^|\.)(?:b-cdn\.net|cloudfront\.net|skillomate\.in|drive\.google\.com)$/.test(imageHost);
-    if (!alreadyOptimizedHost) candidates.push(optimizedProxy);
-    candidates.push(normalizedUrl);
-    if (alreadyOptimizedHost) candidates.push(optimizedProxy);
-  } else {
-    candidates.push(normalizedUrl);
+    candidates.push(`${API_BASE}/api/image-proxy?url=${encodeURIComponent(normalizedUrl)}`);
   }
   if (rawUrl !== normalizedUrl) candidates.push(rawUrl);
 
@@ -398,6 +355,10 @@ function traceImageFailure({ screen, courseId, imageUrl, fallbackUsed }) {
 
 function PosterImage({ course, index = 0, vertical = true, style }) {
   const fallbackTitle = course?.title || "Skillomate";
+  const localSource = (vertical ? course?.thumbnailVerticalAsset : course?.thumbnailAsset)
+    || course?.thumbnailAsset
+    || null;
+  const imageCourse = course ? { ...course, thumbnailAsset: localSource } : course;
 
   return (
     <View style={[StyleSheet.absoluteFill, style]}>
@@ -405,7 +366,7 @@ function PosterImage({ course, index = 0, vertical = true, style }) {
         <Ionicons name="play-circle-outline" size={28} color={C.primary} />
         <Text style={s.artworkFallbackText} numberOfLines={2}>{fallbackTitle}</Text>
       </View>
-      {course ? <CourseThumbnailImage course={course} preferVertical={vertical} /> : null}
+      {imageCourse ? <CourseThumbnailImage course={imageCourse} preferVertical={vertical} /> : null}
     </View>
   );
 }
@@ -422,48 +383,21 @@ function useHorizontalSwipeBoundaryProps() {
   }), [swipeBoundary]);
 }
 
-function cleanAiMarkdownText(text) {
-  return String(text || "")
-    .replace(/\\([*_`#>\-])/g, "$1")
-    .replace(/`([^`\n]+)`/g, "$1")
-    .replace(/\[(.*?)\]\((.*?)\)/g, "$1")
-    .replace(/^\s{0,3}#{1,6}\s+/gm, "")
-    .replace(/^\s{0,3}>\s?/gm, "");
-}
-
-function renderInlineMarkdown(text, baseStyle, keyPrefix) {
-  const parts = cleanAiMarkdownText(text).split(/(\*\*.+?\*\*|\*[^*\n]+\*)/g).filter(part => part !== "");
-  return parts.map((part, index) => {
-    const strong = part.startsWith("**") && part.endsWith("**");
-    const emphasis = !strong && part.startsWith("*") && part.endsWith("*");
-    const content = (strong ? part.slice(2, -2) : emphasis ? part.slice(1, -1) : part)
-      .replace(/\*\*/g, "")
-      .replace(/(^|[^\w])_([^_\n]+)_/g, "$1$2");
-    return (
-      <Text
-        key={`${keyPrefix}-part-${index}`}
-        style={strong ? [baseStyle, s.aiMarkdownStrong] : emphasis ? [baseStyle, s.aiMarkdownEmphasis] : baseStyle}
-      >
-        {content}
-      </Text>
-    );
-  });
-}
-
 function AiMarkdownText({ content, style }) {
-  const lines = cleanAiMarkdownText(content)
-    .replace(/\r\n/g, "\n")
-    .split("\n");
+  const lines = parseAiMarkdown(content);
 
   return (
     <Text style={style}>
-      {lines.map((rawLine, index) => {
-        const bullet = rawLine.match(/^\s*[-*•]\s+(.*)$/);
-        const numbered = rawLine.match(/^\s*(\d+)\.\s+(.*)$/);
-        const line = bullet ? `• ${bullet[1]}` : numbered ? `${numbered[1]}. ${numbered[2]}` : rawLine;
+      {lines.map((line, index) => {
         return (
           <React.Fragment key={`line-${index}`}>
-            {renderInlineMarkdown(line, style, `line-${index}`)}
+            {line.runs.map((run, runIndex) => (
+              <Text key={`line-${index}-part-${runIndex}`} style={[
+                run.bold && s.aiMarkdownStrong,
+                run.italic && s.aiMarkdownEmphasis,
+                run.code && s.aiMarkdownCode,
+              ]}>{run.text}</Text>
+            ))}
             {index < lines.length - 1 ? "\n" : null}
           </React.Fragment>
         );
@@ -488,7 +422,7 @@ function HorizontalRail({ data, renderItem, contentContainerStyle, keyExtractor 
       maxToRenderPerBatch={4}
       windowSize={5}
       updateCellsBatchingPeriod={40}
-      removeClippedSubviews={false}
+      removeClippedSubviews={ANDROID_CLIPPED_SUBVIEWS}
       keyboardShouldPersistTaps="handled"
       directionalLockEnabled
       decelerationRate="fast"
@@ -498,19 +432,49 @@ function HorizontalRail({ data, renderItem, contentContainerStyle, keyExtractor 
 
 function AvatarImage({ avatarId, size = 40, style }) {
   const avatarValue = String(avatarId || "");
-  if (/^(file|content|https?):\/\//i.test(avatarValue) || avatarValue.startsWith("/")) {
+  const [failedAvatarUri, setFailedAvatarUri] = useState("");
+  const isRemoteAvatar = /^(file|content|https?):\/\//i.test(avatarValue) || avatarValue.startsWith("/");
+  const fallbackSource = AVATAR_IMAGES.a1;
+  if (isRemoteAvatar && failedAvatarUri !== avatarValue) {
     return (
-      <Image
-        accessible={false}
-        source={{ uri: avatarValue.startsWith("/") ? `${API_BASE}${avatarValue}` : avatarValue }}
-        style={[{ width: size, height: size, borderRadius: size / 2 }, style]}
-        resizeMode="cover"
-      />
+      <View style={[{ width: size, height: size, borderRadius: size / 2, overflow: "hidden" }, style]}>
+        <Image
+          accessible={false}
+          source={fallbackSource}
+          style={StyleSheet.absoluteFillObject}
+          resizeMode="cover"
+        />
+        <Image
+          accessible={false}
+          source={{ uri: avatarValue.startsWith("/") ? `${API_BASE}${avatarValue}` : avatarValue }}
+          style={StyleSheet.absoluteFillObject}
+          resizeMode="cover"
+          onError={() => setFailedAvatarUri(avatarValue)}
+        />
+      </View>
     );
   }
 
-  const src = AVATAR_IMAGES[avatarId] || AVATAR_IMAGES.a1;
+  const src = AVATAR_IMAGES[avatarId] || fallbackSource;
   return <Image accessible={false} source={src} style={[{ width: size, height: size, borderRadius: size / 2 }, style]} resizeMode="cover" />;
+}
+
+function AccountAvatar({ user, size = 40, style }) {
+  if (user) {
+    return <AvatarImage avatarId={user.avatar || "a1"} size={size} style={style} />;
+  }
+
+  return (
+    <View
+      accessible={false}
+      style={[
+        { width: size, height: size, borderRadius: size / 2, alignItems: "center", justifyContent: "center", backgroundColor: C.surface },
+        style,
+      ]}
+    >
+      <Ionicons name="person-outline" size={Math.round(size * 0.56)} color={C.textSub} />
+    </View>
+  );
 }
 
 async function pickProfileImage() {
@@ -546,22 +510,199 @@ async function pickProfileImage() {
   return { uri: manipulated.uri, mimeType: "image/jpeg" };
 }
 
-const DOWNLOADS_DIR = FileSystem.cacheDirectory ? `${FileSystem.cacheDirectory}skillomate_dl/` : null;
 const hasCourseAccess = user => DEV_UI_QA_ENABLED || hasActivePremiumEntitlement(user);
+async function requestCourseVideos(session, user, courseId) {
+  const path = `/api/${hasCourseAccess(user) && user?._id ? "" : "public/"}courses/${encodeURIComponent(courseId)}/videos`;
+  if (hasCourseAccess(user) && user?._id) return session.requestJson(path);
+  const data = await fetchApiJson(path, null);
+  if (data?.publicAccessPolicy === "explicit-free-v1") return data;
+  // Older servers automatically exposed an introductory lesson. Fail closed until
+  // the backend confirms that only explicitly free content is public.
+  return { ...data, videos: (data?.videos || []).map(video => ({
+    _id: video._id, title: video.title, order: video.order, duration: video.duration,
+    thumbnailUrl: video.thumbnailUrl || null, thumbnailVerticalUrl: video.thumbnailVerticalUrl || null,
+    locked: true, isFree: false,
+  })) };
+}
 const AI_FEATURE_ENABLED = true;
 
 const SPEEDS = [0.25, 0.5, 0.75, 1, 1.25, 1.5, 1.75, 2];
 const HOLD_SPEED_RATE = 2;
-const HOLD_SPEED_DELAY_MS = 140;
+const HOLD_SPEED_DELAY_MS = 320;
+const HOLD_SPEED_CANCEL_MOVE = 12;
 const HOLD_SPEED_SYNC_MS = 120;
+const CENTER_TAP_CANCEL_MOVE = 10;
+const CENTER_TAP_MIN_MS = 85;
+const CENTER_TAP_MAX_MS = 520;
 const PLAYER_CHROME_FADE_IN_MS = 170;
 const PLAYER_CHROME_FADE_OUT_MS = 260;
-const PLAYER_CHROME_AUTO_HIDE_MS = 2800;
+const PLAYER_CHROME_AUTO_HIDE_MS = 2000;
+const PLAYER_EDGE_BACK_WIDTH = 132;
+const PLAYER_EDGE_BACK_STRIP_WIDTH = 56;
+const PLAYER_EDGE_BACK_DISTANCE = 72;
+const PLAYER_EDGE_BACK_CLAIM_DISTANCE = 12;
+const PLAYER_EDGE_BACK_RELEASE_DISTANCE = 56;
+const PLAYER_EDGE_BACK_RELEASE_VELOCITY = 0.48;
+const PLAYER_EDGE_BACK_RELEASE_VELOCITY_DISTANCE = 24;
+const GLOBAL_EDGE_BACK_WIDTH = 30;
+const GLOBAL_EDGE_BACK_CLAIM_DISTANCE = 14;
+const GLOBAL_EDGE_BACK_RELEASE_DISTANCE = 84;
+const GLOBAL_EDGE_BACK_RELEASE_VELOCITY = 0.72;
+const GLOBAL_EDGE_BACK_RELEASE_VELOCITY_DISTANCE = 34;
+const globalEdgeBackMemory = { scenes: [], backPending: false };
 const AUTO_QUALITY_LABEL = "Auto";
 const FALLBACK_QUALITY_OPTIONS = ["144p", "240p", "360p", "480p", "720p", "1080p"];
 const VIDEO_COMPLETE_THRESHOLD = 0.9;
 const PROTECTED_VIDEO_CAPTURE_KEY = "skillomate-course-video";
 const SHOW_DRAFT_HOME_RECOMMENDATIONS = false;
+const MOTION_FAST_MS = 140;
+const MOTION_MEDIUM_MS = 220;
+let cachedReducedMotion = false;
+let reducedMotionSubscription = null;
+const reducedMotionListeners = new Set();
+
+function publishReducedMotion(enabled) {
+  cachedReducedMotion = Boolean(enabled);
+  reducedMotionListeners.forEach(listener => listener(cachedReducedMotion));
+}
+
+function ensureReducedMotionSubscription() {
+  if (reducedMotionSubscription) return;
+  AccessibilityInfo.isReduceMotionEnabled?.()
+    .then(publishReducedMotion)
+    .catch(() => {});
+  reducedMotionSubscription = AccessibilityInfo.addEventListener?.("reduceMotionChanged", publishReducedMotion) || { remove: () => {} };
+}
+
+function useReducedMotionPreference() {
+  const [reduceMotion, setReduceMotion] = useState(cachedReducedMotion);
+
+  useEffect(() => {
+    let mounted = true;
+    const listener = enabled => {
+      if (mounted) setReduceMotion(Boolean(enabled));
+    };
+    reducedMotionListeners.add(listener);
+    ensureReducedMotionSubscription();
+    return () => {
+      mounted = false;
+      reducedMotionListeners.delete(listener);
+      if (reducedMotionListeners.size === 0) {
+        reducedMotionSubscription?.remove?.();
+        reducedMotionSubscription = null;
+      }
+    };
+  }, []);
+
+  return reduceMotion;
+}
+
+function MotionPressable({
+  style,
+  disabled,
+  pressScale = 0.985,
+  pressOpacity = 0.94,
+  feedbackDuration = MOTION_FAST_MS,
+  onPressIn,
+  onPressOut,
+  ...props
+}) {
+  const reduceMotion = useReducedMotionPreference();
+  const pressAnim = useRef(new Animated.Value(0)).current;
+
+  const animatePress = useCallback((pressed) => {
+    if (reduceMotion || disabled) {
+      pressAnim.setValue(0);
+      return;
+    }
+    Animated.timing(pressAnim, {
+      toValue: pressed ? 1 : 0,
+      duration: feedbackDuration,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  }, [disabled, feedbackDuration, pressAnim, reduceMotion]);
+
+  useEffect(() => () => pressAnim.stopAnimation(), [pressAnim]);
+
+  return (
+    <AnimatedPressable
+      {...props}
+      disabled={disabled}
+      onPressIn={event => {
+        animatePress(true);
+        onPressIn?.(event);
+      }}
+      onPressOut={event => {
+        animatePress(false);
+        onPressOut?.(event);
+      }}
+      style={[
+        style,
+        {
+          opacity: pressAnim.interpolate({ inputRange: [0, 1], outputRange: [1, pressOpacity] }),
+          transform: [{ scale: pressAnim.interpolate({ inputRange: [0, 1], outputRange: [1, pressScale] }) }],
+        },
+      ]}
+    />
+  );
+}
+
+function ScreenTransition({ children, transitionKey, axis = "x", distance = 18, duration = MOTION_MEDIUM_MS }) {
+  const reduceMotion = useReducedMotionPreference();
+  const opacity = useRef(new Animated.Value(1)).current;
+  const offset = useRef(new Animated.Value(0)).current;
+
+  useEffect(() => {
+    opacity.stopAnimation();
+    offset.stopAnimation();
+    if (reduceMotion) {
+      opacity.setValue(1);
+      offset.setValue(0);
+      return undefined;
+    }
+    opacity.setValue(0.96);
+    offset.setValue(distance);
+    const animation = Animated.parallel([
+      Animated.timing(opacity, {
+        toValue: 1,
+        duration,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+      Animated.timing(offset, {
+        toValue: 0,
+        duration,
+        easing: Easing.out(Easing.cubic),
+        useNativeDriver: true,
+      }),
+    ]);
+    animation.start();
+    return () => {
+      animation.stop();
+    };
+  }, [axis, distance, duration, offset, opacity, reduceMotion, transitionKey]);
+
+  const translate = axis === "y" ? { translateY: offset } : { translateX: offset };
+
+  return (
+    <Animated.View style={{ flex: 1, opacity, transform: [translate] }}>
+      {children}
+    </Animated.View>
+  );
+}
+
+const isFilmmakingCourseTitle = title => /ai\s*(film|filmmaking|film\s*making)|film\s*making|filmmaking/i.test(String(title || ""));
+const isInfluencerCourseTitle = title => /ai\s*influencer/i.test(String(title || ""));
+const isAiFoundationsCourseTitle = title => /ai\s*basic/i.test(String(title || ""));
+
+function getHomeContentForCourse(course, lessons = []) {
+  const lessonCount = lessons.length || Number(course?.lessonCount || course?.videoCount || 0);
+  if (lessonCount >= 8 && isFilmmakingCourseTitle(course?.title)) return HOME_FILMMAKING_CONTENT;
+  if (lessonCount >= 35 && isInfluencerCourseTitle(course?.title)) return HOME_INFLUENCER_CONTENT;
+  if (lessonCount >= 10 && isAiFoundationsCourseTitle(course?.title)) return HOME_AI_FOUNDATIONS_CONTENT;
+  return null;
+}
 
 // SDK 51: host may live in manifest2.extra.expoGo.debuggerHost, not at the root
 const _m1 = Constants.__unsafeNoWarnManifest || Constants.expoConfig || {};
@@ -574,17 +715,27 @@ const _rawHost =
   "";
 const EXPO_HOST = _rawHost.split(":")[0] || "localhost";
 const DEV_API_PORT = process.env.EXPO_PUBLIC_API_PORT || "3000";
+const IOS_DEV_API_HOST = process.env.EXPO_PUBLIC_IOS_API_HOST
+  || (EXPO_HOST && EXPO_HOST !== "localhost" ? EXPO_HOST : "127.0.0.1");
+const IOS_DEV_API_BASE = process.env.EXPO_PUBLIC_IOS_API_HOST
+  ? `http://${IOS_DEV_API_HOST}:${DEV_API_PORT}`
+  : "https://api.skillomate.in";
 const DEFAULT_API_BASE = __DEV__
   ? (Platform.OS === "android"
     ? `http://${EXPO_HOST === "localhost" ? "10.0.2.2" : EXPO_HOST}:${DEV_API_PORT}`
-    : `http://${EXPO_HOST}:${DEV_API_PORT}`)
+    : IOS_DEV_API_BASE)
   : "https://api.skillomate.in";
 const normalizeBaseUrl = url => String(url || "").replace(/\/+$/, "");
-const API_BASE = normalizeBaseUrl(process.env.EXPO_PUBLIC_API_BASE || DEFAULT_API_BASE);
+const ENV_API_BASE = process.env.EXPO_PUBLIC_API_BASE || "";
+const PLATFORM_API_BASE = (__DEV__ && Platform.OS === "ios")
+  ? ENV_API_BASE.replace(/^http:\/\/10\.0\.2\.2(?=[:/]|$)/, IOS_DEV_API_BASE)
+  : ENV_API_BASE;
+const API_BASE = normalizeBaseUrl(PLATFORM_API_BASE || DEFAULT_API_BASE);
 const WEB_APP_BASE = normalizeBaseUrl(process.env.EXPO_PUBLIC_WEB_APP_BASE || "https://skillomate.in");
 const BUNNY_CDN_BASE = normalizeBaseUrl(process.env.EXPO_PUBLIC_BUNNY_CDN_BASE || "https://edunex.b-cdn.net");
 const API_REQUEST_TIMEOUT_MS = 12000;
 const API_NETWORK_RETRY_DELAYS_MS = [0, 600, 1600];
+const SESSION_VALIDATION_INTERVAL_MS = 60 * 1000;
 
 async function openSafeExternalUrl(url, context = "resource") {
   const decision = canOpenExternalUrl(url, Platform.OS);
@@ -630,7 +781,7 @@ const LEGAL_APP_PAGES = {
     sections: [
       { title: "Information we collect", body: "We may process your name, mobile number, age, gender, avatar or optional profile photo, login and IP security records, course progress, wishlist, certificates, payment status, device context, and support messages." },
       { title: "How information is used", body: "Information is used to create and secure accounts, provide learning features, track progress, process subscriptions, answer support requests, and prevent abuse." },
-      { title: "Nex AI data", body: "Only after you choose Allow, fal.ai, OpenRouter, and Google Gemini may process your question, up to 12 recent messages, and relevant course material. Your profile name is not sent. You can withdraw consent and delete history in AI Data Controls." },
+      { title: "Nex AI data", body: "After you allow AI data sharing, fal.ai, OpenRouter and the model provider shown in the permission notice process your messages, up to 12 recent chat messages, relevant course/lesson context and chosen tutor name to generate replies. Skillomate does not automatically attach account profile, contact, age, gender, membership or payment records. Private account answers are excluded from external AI history. Personal information you type may still be shared. Avoid sensitive information. Manage permission and delete saved chats in Nex AI > Chat history > AI Data Controls. Withdrawal stops future requests; it cannot recall data already sent." },
       { title: "Payments and service providers", body: "Payment, verification, media, hosting, storage, and AI providers may process the information required to deliver their services. Sensitive payment credentials are entered through the payment provider." },
       { title: "Device storage and permissions", body: "The app may use internet, storage, vibration, and screen-capture controls for account, media, downloads, exports, and protected learning features. Permissions can be managed in device settings." },
       { title: "Security and retention", body: "We use technical and organizational safeguards, but no online service can guarantee absolute security. Information is kept only as long as needed for product, legal, payment, security, and support purposes." },
@@ -710,7 +861,7 @@ const TERMS_CONTENT = {
     {
       title: "Course Access",
       icon: "play-circle-outline",
-      body: "Public course catalogues and previews may be available, while protected lessons require sign-in and a qualifying trial or subscription.",
+      body: "Browse published courses and watch free lessons without signing in. Paid lessons require a qualifying purchase. Sign in to manage your membership and sync account features.",
     },
     {
       title: "Trials And Subscriptions",
@@ -774,7 +925,7 @@ const PRIVACY_CONTENT = {
     {
       title: "Nex AI",
       icon: "sparkles-outline",
-      body: "Only after you choose Allow, fal.ai, OpenRouter, and Google Gemini may process your question, up to 12 recent messages, and relevant course context. Your profile name is not sent. AI Data Controls let you withdraw consent and delete history.",
+      body: "After you allow AI data sharing, fal.ai, OpenRouter and the model provider shown in the permission notice process your messages, up to 12 recent chat messages, relevant course/lesson context and chosen tutor name to generate replies. Skillomate does not automatically attach account profile, contact, age, gender, membership or payment records. Private account answers are excluded from external AI history. Personal information you type may still be shared. Avoid sensitive information. Manage permission and delete saved chats in Nex AI > Chat history > AI Data Controls. Withdrawal stops future requests; it cannot recall data already sent.",
     },
     {
       title: "Payments And Subscriptions",
@@ -818,7 +969,14 @@ async function readJsonResponse(res) {
   const raw = await res.text();
   if (!raw) return {};
   try { return JSON.parse(raw); }
-  catch { return { error: raw }; }
+  catch {
+    // Proxies and unavailable routes may return HTML; never render that body in the app.
+    const message = res.status === 404
+      ? "This content is temporarily unavailable. Please try again later."
+      : "The service is temporarily unavailable. Please try again shortly.";
+    if (res.ok) throw new Error("The server returned an unexpected response. Please try again.");
+    return { error: message };
+  }
 }
 
 const wait = milliseconds => new Promise(resolve => setTimeout(resolve, milliseconds));
@@ -872,43 +1030,6 @@ async function fetchApiJson(path, fallback = null, signal, headers = {}) {
   }
 }
 
-function courseArray(data) {
-  return (Array.isArray(data) ? data : data?.courses || []).filter(course => course && !course.isMock);
-}
-
-async function fetchCourseCatalog(cacheKey, path, options = {}) {
-  const cached = peekCatalogCache(cacheKey);
-  const maxCacheAgeMs = Number(options.maxCacheAgeMs || 0);
-  if (cached && maxCacheAgeMs > 0 && Date.now() - cached.savedAt <= maxCacheAgeMs) {
-    prefetchCourseThumbnails(cached.courses);
-    return cached.courses;
-  }
-  return requestCatalogOnce(cacheKey, async () => {
-    const cacheHeaders = { "Cache-Control": "no-cache", Pragma: "no-cache" };
-    let courses = [];
-    try {
-      courses = courseArray(await fetchApiJson(path, [], undefined, cacheHeaders));
-      if (!courses.length) {
-        const separator = path.includes("?") ? "&" : "?";
-        courses = courseArray(await fetchApiJson(
-          `${path}${separator}refresh=${Date.now()}`,
-          [],
-          undefined,
-          cacheHeaders,
-        ));
-      }
-    } catch (error) {
-      if (cached?.courses?.length) return cached.courses;
-      return PRODUCTION_CATALOG_FALLBACK;
-    }
-    if (!courses.length && cached?.courses?.length) return cached.courses;
-    if (!courses.length) return PRODUCTION_CATALOG_FALLBACK;
-    await writeCatalogCache(AsyncStorage, cacheKey, courses);
-    prefetchCourseThumbnails(courses);
-    return courses;
-  });
-}
-
 async function postApiJson(paths, body) {
   const candidates = Array.isArray(paths) ? paths : [paths];
   let last = null;
@@ -916,7 +1037,7 @@ async function postApiJson(paths, body) {
     const res = await fetchWithNetworkRetry(`${API_BASE}${path}`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(body),
+      body: JSON.stringify({ ...body, ...mobileSessionMetadata() }),
     });
     const data = await readJsonResponse(res);
     last = { res, data };
@@ -1012,9 +1133,35 @@ const TYPE = {
 
 const ICON_FAMILY = "Ionicons";
 
-// Skillomate uses one premium dark-and-gold theme across iOS and Android.
+// Skillomate keeps the premium gold identity while allowing learners to choose
+// the surrounding app appearance.
 const EDUNEX_MOBILE_TOKENS = {
   colors: {
+    light: {
+      isDark: false,
+      onPrimary: "#17130B",
+      background: "#FAF7F1",
+      navigation: "#FAF7F1",
+      surface: "#FFFDF8",
+      surfaceWarm: "#F5EFE4",
+      surfaceElevated: "#FFFFFF",
+      surfacePressed: "#ECE2D2",
+      panel: "#F2E3C5",
+      panelSecondary: "#F6EFE2",
+      textStrong: "#17130B",
+      text: "#252017",
+      textSecondary: "#6B6257",
+      textMuted: "#8D8376",
+      border: "#E5D9C7",
+      borderStrong: "#CDBB9F",
+      primary: "#C58B2A",
+      primaryPressed: "#936516",
+      accent: "#A96F18",
+      accentSoft: "#F4E4C4",
+      success: "#607548",
+      warning: "#A96F18",
+      error: "#DC2626",
+    },
     dark: {
       isDark: true,
       onPrimary: "#17130B",
@@ -1049,6 +1196,13 @@ const EDUNEX_MOBILE_TOKENS = {
   icons: { family: ICON_FAMILY, style: "outline" },
 };
 
+const THEME_STORAGE_KEY = "skillomate_theme_mode";
+const THEME_OPTIONS = [
+  { key: "system", label: "System", icon: "phone-portrait-outline", detail: "Follows device appearance" },
+  { key: "light", label: "Light", icon: "sunny-outline", detail: "Cream and gold" },
+  { key: "dark", label: "Dark", icon: "moon-outline", detail: "Noir gold" },
+];
+
 function buildTheme(mode) {
   const base = EDUNEX_MOBILE_TOKENS.colors[mode];
   return {
@@ -1068,8 +1222,25 @@ function buildTheme(mode) {
   };
 }
 
+const LIGHT_THEME = buildTheme("light");
 const DARK_THEME = buildTheme("dark");
+const DEFAULT_THEME_MODE = "dark";
 const C = { ...DARK_THEME };
+
+function normalizeThemeMode(mode) {
+  if (mode === "auto") return "system";
+  return THEME_OPTIONS.some(option => option.key === mode) ? mode : DEFAULT_THEME_MODE;
+}
+
+function resolveThemeMode(mode, systemScheme) {
+  const normalized = normalizeThemeMode(mode);
+  if (normalized === "system") return systemScheme === "dark" ? "dark" : "light";
+  return normalized;
+}
+
+function getTheme(mode) {
+  return mode === "light" ? LIGHT_THEME : DARK_THEME;
+}
 
 function stringToColor(str) {
   const palette = [
@@ -1088,18 +1259,7 @@ const PLAYER_CSS = `
   .shield{position:absolute;inset:0;z-index:2;background:transparent}
 `;
 const EMBED_PLAYER_POLL_MS = Platform.OS === "android" ? 1000 : 500;
-const VIDEO_TIME_UPDATE_INTERVAL = 0.5;
-const NATIVE_VIDEO_BUFFER_OPTIONS = Platform.OS === "android"
-  ? {
-      preferredForwardBufferDuration: 45,
-      minBufferForPlayback: 2.5,
-      maxBufferBytes: 0,
-      prioritizeTimeOverSizeThreshold: true,
-    }
-  : {
-      preferredForwardBufferDuration: 45,
-      waitsToMinimizeStalling: true,
-    };
+const VIDEO_TIME_UPDATE_INTERVAL = Platform.OS === "android" ? 1.25 : 1;
 
 function buildYoutubePlayerHtml(videoId, origin) {
   return `<!DOCTYPE html><html><head>
@@ -1115,6 +1275,7 @@ function buildYoutubePlayerHtml(videoId, origin) {
     var player = null;
     var pending = [];
     var pollTimer = null;
+    var ytVolume = 100;
     function post(data) {
       try { window.ReactNativeWebView.postMessage(JSON.stringify(data)); } catch(e) {}
     }
@@ -1178,7 +1339,7 @@ function buildYoutubePlayerHtml(videoId, origin) {
           onReady: function() {
             pending.forEach(function(fn) { try { fn(); } catch(e) {} });
             pending = [];
-            try { player.unMute(); player.playVideo(); } catch(e) {}
+            try { player.setVolume(ytVolume); player.unMute(); player.playVideo(); } catch(e) {}
             startPolling();
             emitQualities();
             post({ type:'ready' });
@@ -1200,7 +1361,13 @@ function buildYoutubePlayerHtml(videoId, origin) {
             player.playVideo();
           }
           else if (func === 'mute') player.mute();
-          else if (func === 'unMute') player.unMute();
+          else if (func === 'unMute') { player.setVolume(ytVolume); player.unMute(); }
+          else if (func === 'setVolume') {
+            ytVolume = Math.max(0, Math.min(100, Number(args[0]) || 0));
+            player.setVolume(ytVolume);
+            if (ytVolume <= 0) player.mute();
+            else player.unMute();
+          }
           else if (func === 'setPlaybackRate') player.setPlaybackRate(Number(args[0]) || 1);
           else if (func === 'setQuality') {
             var quality = ytQualityToken(args[0]);
@@ -1244,6 +1411,7 @@ function buildEmbedPlayerHtml(embedUrl, initialTime = 0) {
     var pollTimer = null;
     var availableQualities = [];
     var wantsMuted = false;
+    var playerVolume = 100;
     var standardQualities = ${JSON.stringify(FALLBACK_QUALITY_OPTIONS.map(q => Number(q.replace('p', ''))))};
     function post(data) {
       try { window.ReactNativeWebView.postMessage(JSON.stringify(data)); } catch(e) {}
@@ -1290,12 +1458,27 @@ function buildEmbedPlayerHtml(embedUrl, initialTime = 0) {
           if (player && player.mute) player.mute();
         } else {
           if (player && player.unmute) player.unmute();
-          if (player && player.setVolume) player.setVolume(100);
+          if (player && player.setVolume) player.setVolume(playerVolume);
         }
       } catch(e) {}
       playerMessage(wantsMuted ? 'mute' : 'unmute');
       playerMessage('setMuted', wantsMuted);
-      if (!wantsMuted) playerMessage('setVolume', 100);
+      if (!wantsMuted) playerMessage('setVolume', playerVolume);
+    }
+    function setPlayerVolume(value) {
+      playerVolume = Math.max(0, Math.min(100, Number(value) || 0));
+      wantsMuted = playerVolume <= 0;
+      try {
+        if (player && player.setVolume) player.setVolume(playerVolume);
+        if (wantsMuted) {
+          if (player && player.mute) player.mute();
+        } else if (player && player.unmute) {
+          player.unmute();
+        }
+      } catch(e) {}
+      playerMessage('setVolume', playerVolume);
+      playerMessage(wantsMuted ? 'mute' : 'unmute');
+      playerMessage('setMuted', wantsMuted);
     }
     function ensureAudible() {
       if (wantsMuted) return;
@@ -1433,6 +1616,11 @@ function buildEmbedPlayerHtml(embedUrl, initialTime = 0) {
         setMutedState(!!m);
       });
     };
+    window.bunnyVolume = function(v) {
+      exec(function(){
+        setPlayerVolume(v);
+      });
+    };
     window.bunnySpeed = function(r) {
       exec(function(){
         try { player.setPlaybackRate(r); } catch(e) {}
@@ -1558,12 +1746,8 @@ function sourceUri(source) {
 function videoSourceFromUri(uri) {
   const value = String(uri || "").trim();
   if (!value) return null;
-  const isHls = /\.m3u8(?:[?#]|$)/i.test(value);
-  const source = {
-    uri: value,
-    useCaching: /(?:^|\.)b-cdn\.net(?:\/|$)/i.test(value) && (Platform.OS === "android" || !isHls),
-  };
-  if (isHls) source.contentType = "hls";
+  const source = { uri: value };
+  if (/\.m3u8(?:[?#]|$)/i.test(value)) source.contentType = "hls";
   return source;
 }
 
@@ -1830,19 +2014,11 @@ function normalizeTextList(value) {
 }
 
 function getVideoNotes(video) {
-  const direct = [
-    video?.notes,
-    video?.lectureNotes,
-    video?.lessonNotes,
-    video?.keyNotes,
-    video?.summary,
-  ].find(value => typeof value === "string" && value.trim());
-  if (direct) return direct.trim();
-  return getVideoDescription(video);
+  return firstNonEmptyText(video?.notes, video?.lectureNotes, video?.lessonNotes, video?.keyNotes, video?.studyNotes);
 }
 
 function getVideoPrompts(video) {
-  return normalizeTextList(video?.prompts || video?.lessonPrompts || video?.practicePrompts || video?.aiPrompts);
+  return normalizeTextList(video?.prompts || video?.lessonPrompts || video?.practicePrompts || video?.aiPrompts || video?.examplePrompt);
 }
 
 function getVideoResources(video) {
@@ -1866,63 +2042,68 @@ function getVideoKey(video, index = 0) {
   return String(video?._id || video?.id || video?.bunnyGuid || video?.bunnyVideoId || video?.youtubeId || video?.videoId || index);
 }
 
+function getVideoAliases(video, index = 0) {
+  return [
+    video?._id,
+    video?.id,
+    video?.bunnyGuid,
+    video?.bunnyVideoId,
+    video?.youtubeId,
+    video?.videoId,
+    index,
+  ]
+    .filter(value => value !== undefined && value !== null && value !== "")
+    .map(String);
+}
+
+function firstNonEmptyText(...values) {
+  return values.find(value => typeof value === "string" && value.trim())?.trim() || "";
+}
+
+function firstDefinedValue(...values) {
+  return values.find(value => value !== undefined && value !== null);
+}
+
+function mergeVideoDetails(base = {}, fresh = {}) {
+  const merged = { ...base, ...fresh };
+  const notes = firstNonEmptyText(
+    fresh.notes,
+    fresh.lectureNotes,
+    fresh.lessonNotes,
+    fresh.keyNotes,
+    fresh.studyNotes,
+    base.notes,
+    base.lectureNotes,
+    base.lessonNotes,
+    base.keyNotes,
+    base.studyNotes,
+  );
+  const prompts = firstDefinedValue(fresh.prompts, fresh.lessonPrompts, fresh.practicePrompts, fresh.aiPrompts, fresh.examplePrompt, base.prompts, base.lessonPrompts, base.practicePrompts, base.aiPrompts, base.examplePrompt);
+
+  if (notes) merged.notes = notes;
+  if (prompts !== undefined) merged.prompts = prompts;
+  return merged;
+}
+
+function mergeVideoListWithDetails(previousVideos = [], freshVideos = []) {
+  if (!Array.isArray(previousVideos) || previousVideos.length === 0) return Array.isArray(freshVideos) ? freshVideos : [];
+  if (!Array.isArray(freshVideos) || freshVideos.length === 0) return previousVideos;
+
+  const freshByAlias = new Map();
+  freshVideos.forEach((video, index) => {
+    getVideoAliases(video, index).forEach(alias => {
+      if (!freshByAlias.has(alias)) freshByAlias.set(alias, video);
+    });
+  });
+
+  return previousVideos.map((video, index) => {
+    const fresh = getVideoAliases(video, index).map(alias => freshByAlias.get(alias)).find(Boolean) || freshVideos[index];
+    return fresh ? mergeVideoDetails(video, fresh) : video;
+  });
+}
+
 function isPlayableVideo(video) {
   return !!(video?.playbackRequired || video?.hlsUrl || video?.playlistUrl || video?.streamUrl || video?.embedUrl || video?.videoUrl || video?.bunnyGuid || video?.bunnyVideoId || video?.youtubeId || video?.videoId);
-}
-
-const COURSE_PLAYLIST_CACHE_TTL_MS = 10 * 60 * 1000;
-const COURSE_PLAYLIST_CACHE_MAX_ENTRIES = 24;
-const coursePlaylistCache = new Map();
-const coursePlaylistRequests = new Map();
-
-function hasPlayableCourseVideos(course) {
-  const videos = Array.isArray(course?.videos) ? course.videos : [];
-  return videos.length > 0 && videos.every(isPlayableVideo);
-}
-
-function coursePlaylistCacheKey(user, courseId) {
-  return `${user?._id || user?.id || "user"}:${user?.sessionId || "session"}:${courseId || "course"}`;
-}
-
-function readCoursePlaylistCache(user, courseId, now = Date.now()) {
-  const key = coursePlaylistCacheKey(user, courseId);
-  const cached = coursePlaylistCache.get(key);
-  if (!cached || now - cached.savedAt > COURSE_PLAYLIST_CACHE_TTL_MS) {
-    if (cached) coursePlaylistCache.delete(key);
-    return null;
-  }
-  coursePlaylistCache.delete(key);
-  coursePlaylistCache.set(key, cached);
-  return cached.videos;
-}
-
-function writeCoursePlaylistCache(user, courseId, videos, now = Date.now()) {
-  if (!courseId || !Array.isArray(videos) || !videos.length) return videos || [];
-  const key = coursePlaylistCacheKey(user, courseId);
-  coursePlaylistCache.delete(key);
-  coursePlaylistCache.set(key, { videos, savedAt: now });
-  while (coursePlaylistCache.size > COURSE_PLAYLIST_CACHE_MAX_ENTRIES) {
-    coursePlaylistCache.delete(coursePlaylistCache.keys().next().value);
-  }
-  return videos;
-}
-
-async function requestCoursePlaylist(session, user, courseId, options = {}) {
-  if (!courseId) throw new Error("Course unavailable.");
-  const key = coursePlaylistCacheKey(user, courseId);
-  if (!options.forceRefresh) {
-    const cached = readCoursePlaylistCache(user, courseId);
-    if (cached) return cached;
-    const pending = coursePlaylistRequests.get(key);
-    if (pending) return pending;
-  }
-  const request = session.requestJson(`/api/courses/${encodeURIComponent(courseId)}/videos`)
-    .then(data => writeCoursePlaylistCache(user, courseId, Array.isArray(data?.videos) ? data.videos : []))
-    .finally(() => {
-      if (coursePlaylistRequests.get(key) === request) coursePlaylistRequests.delete(key);
-    });
-  coursePlaylistRequests.set(key, request);
-  return request;
 }
 
 function getBunnyGuid(video) {
@@ -1950,6 +2131,68 @@ function getBunnyLibraryId(video) {
     if (match?.[1]) return match[1];
   }
   return "";
+}
+
+function getDownloadId(video, index = 0, courseId = "") {
+  if (video?.downloadId) return safeDownloadId(video.downloadId);
+  const bunnyGuid = getBunnyGuid(video);
+  if (bunnyGuid) return safeDownloadId(bunnyGuid);
+  const stableId = video?._id || video?.id || video?.videoId || video?.cloudfrontVideoId || index;
+  const hlsLikeUrl = String(video?.hlsUrl || video?.playlistUrl || video?.streamUrl || video?.videoUrl || "").trim();
+  if (video?.provider === "aws_cloudfront" || video?.sourceType === "aws_cloudfront" || /\.m3u8(?:[?#]|$)/i.test(hlsLikeUrl)
+    || getProtectedCourseDownloadKind(video, courseId) === "hls") {
+    return safeDownloadId(`cloud_${stableId}`);
+  }
+  const directUrl = String(video?.videoUrl || video?.streamUrl || "").trim();
+  if (/\.(mp4|m4v|mov|webm)(?:[?#]|$)/i.test(directUrl)) {
+    return safeDownloadId(`media_${stableId}`);
+  }
+  return "";
+}
+
+function getDownloadKind(video) {
+  if (getBunnyGuid(video)) return "bunny";
+  const directUrl = String(video?.videoUrl || video?.streamUrl || "").trim();
+  if (/\.(mp4|m4v|mov|webm)(?:[?#]|$)/i.test(directUrl)) return "direct";
+  const hlsLikeUrl = String(video?.hlsUrl || video?.playlistUrl || video?.streamUrl || video?.videoUrl || "").trim();
+  if (video?.provider === "aws_cloudfront" || video?.sourceType === "aws_cloudfront" || /\.m3u8(?:[?#]|$)/i.test(hlsLikeUrl)) return "hls";
+  return "";
+}
+
+function getProtectedCourseDownloadKind(video, courseId) {
+  return getDownloadKind(video) || (courseId && (video?._id || video?.id || video?.videoId) ? "hls" : "");
+}
+
+function LessonDownloadButton({ video, index, courseId, courseTitle, download, onDownload, variant = "row" }) {
+  const busy = download?.status === "downloading";
+  const saved = download?.status === "done";
+  const failed = download?.status === "error";
+  const available = typeof onDownload === "function"
+    && Boolean(getDownloadId(video, index, courseId) && getProtectedCourseDownloadKind(video, courseId));
+  const title = video?.title || `Lesson ${index + 1}`;
+  const label = saved ? "Saved" : busy ? downloadPresentation(download).shortLabel : failed ? "Retry" : available ? "Download" : "Unavailable";
+  const rail = variant === "rail";
+  const disabled = !available || busy || saved;
+  return (
+    <TouchableOpacity
+      style={rail ? s.webPlayerRailBtn : [s.videoDownloadButton, saved && s.videoDownloadButtonDone, busy && s.videoDownloadButtonBusy]}
+      onPress={event => {
+        event?.stopPropagation?.();
+        if (!disabled) onDownload(video, courseId, courseTitle || "", index);
+      }}
+      disabled={disabled}
+      accessibilityRole="button"
+      accessibilityLabel={saved ? `${title} is downloaded` : busy ? `${title}. ${downloadPresentation(download).label}` : `${label} ${title}`}
+      accessibilityState={{ disabled, busy }}
+      accessibilityLiveRegion="polite"
+      hitSlop={{ top: 6, bottom: 6, left: 6, right: 6 }}
+    >
+      {busy ? <ActivityIndicator size="small" color={rail ? "#fff" : C.primary} /> : (
+        <Ionicons name={saved ? "checkmark-circle" : failed ? "refresh" : "download-outline"} size={rail ? 21 : 19} color={rail ? "#fff" : saved ? C.success : C.primary} />
+      )}
+      <Text style={rail ? s.webPlayerRailText : s.videoDownloadButtonText}>{label}</Text>
+    </TouchableOpacity>
+  );
 }
 
 const PLAYBACK_ACCESS_TIMEOUT_MS = 30000;
@@ -1984,12 +2227,13 @@ async function fetchPlaybackLease({ courseId, video, user, signal, timeoutMs = P
   }
   const requestTimer = setTimeout(() => controller.abort(), timeoutMs);
   try {
-    const url = `${API_BASE}/api/courses/${courseId}/videos/${video._id}/playback-access`;
-    const body = JSON.stringify({ userId: user?._id, sessionId: user?.sessionId });
+    const publicPath = video.publicPlayback ? "/public" : "";
+    const url = `${API_BASE}/api${publicPath}/courses/${courseId}/videos/${video._id}/playback-access`;
+    const body = JSON.stringify(video.publicPlayback ? {} : { userId: user?._id, sessionId: user?.sessionId });
     let response = await fetch(url, {
       method: "POST",
       signal: controller.signal,
-      headers: authHeadersForUser(user, { "Content-Type": "application/json" }),
+      headers: authHeadersForUser(video.publicPlayback ? null : user, { "Content-Type": "application/json" }),
       body,
     });
     if ((response.status === 401 || response.status === 403) && (user?.accessToken || user?.token)) {
@@ -2016,8 +2260,9 @@ async function fetchPlaybackLease({ courseId, video, user, signal, timeoutMs = P
 }
 
 function getLessonThumbnailUrl(lesson, course) {
-  if (lesson?.thumbnailUrl || lesson?.thumbnailVerticalUrl) {
-    return normalizeThumbnailUrl(lesson.thumbnailUrl || lesson.thumbnailVerticalUrl, 640);
+  for (const candidate of [lesson?.thumbnailUrl, lesson?.thumbnailVerticalUrl]) {
+    const thumbnail = normalizeThumbnailUrl(candidate, 640);
+    if (thumbnail) return thumbnail;
   }
   const bunnyGuid = getBunnyGuid(lesson);
   if (bunnyGuid) {
@@ -2026,27 +2271,19 @@ function getLessonThumbnailUrl(lesson, course) {
   if (lesson?.youtubeId) {
     return `https://img.youtube.com/vi/${lesson.youtubeId}/mqdefault.jpg`;
   }
-  return getCourseThumbnailUri(course, false) || "";
-}
-
-function prefetchHomeCourseThumbnails(course, limit = 8) {
-  if (!course) return;
-  prefetchCourseThumbnails([course], 1);
-  const lessonUrls = (Array.isArray(course.videos) ? course.videos : [])
-    .slice(0, limit)
-    .map(lesson => getLessonThumbnailUrl(lesson, course))
-    .filter(Boolean);
-  for (const url of lessonUrls) {
-    if (prefetchedThumbnailUrls.has(url)) continue;
-    prefetchedThumbnailUrls.add(url);
-    Image.prefetch(url).catch(() => prefetchedThumbnailUrls.delete(url));
-  }
+  return getCourseThumbnailUri(course, true) || getCourseThumbnailUri(course, false) || "";
 }
 
 function getDownloadFailureMessage(error, status) {
   const statusCode = Number(status || 0);
   const message = String(error?.message || error || "").toLowerCase();
 
+  if (message.includes("incomplete") || message.includes("partial")) {
+    return "The video download was incomplete. Please retry the download.";
+  }
+  if (message.includes("prepare") || message.includes("preparation")) {
+    return "The video could not be prepared for offline viewing. Please retry.";
+  }
   if (statusCode === 401 || statusCode === 403) {
     return "Course access could not be verified. Sign in again, then retry.";
   }
@@ -2059,12 +2296,111 @@ function getDownloadFailureMessage(error, status) {
   return "This lesson could not be saved. Check your connection and course access, then retry.";
 }
 
+function formatDownloadSize(bytes) {
+  const value = Number(bytes || 0);
+  if (!Number.isFinite(value) || value <= 0) return "";
+  if (value >= 1024 * 1024 * 1024) return `${(value / (1024 * 1024 * 1024)).toFixed(1)} GB`;
+  if (value >= 1024 * 1024) return `${Math.max(1, Math.round(value / (1024 * 1024)))} MB`;
+  return `${Math.max(1, Math.round(value / 1024))} KB`;
+}
+
+function extensionForDownloadResource(url, fallback = "bin") {
+  try {
+    const pathname = new URL(url).pathname;
+    const match = pathname.match(/\.([a-z0-9]+)$/i);
+    if (match?.[1]) return match[1].toLowerCase();
+  } catch {}
+  return fallback;
+}
+
+function rewriteHlsAttributeUris(line, playlistUrl, registerResource) {
+  return String(line || "").replace(/URI="([^"]+)"/g, (match, uri) => {
+    const absolute = absoluteVideoTrackUrl(uri, playlistUrl);
+    if (!absolute) return match;
+    return `URI="${registerResource(absolute, extensionForDownloadResource(absolute, "key"))}"`;
+  });
+}
+
+async function readRemoteText(url, signal) {
+  const response = await fetch(url, { redirect: "follow", signal });
+  if (!response.ok) throw new Error(`Download source returned ${response.status}`);
+  return response.text();
+}
+
+async function selectHlsMediaPlaylist(masterUrl, signal) {
+  const masterText = await readRemoteText(masterUrl, signal);
+  const variants = parseHlsVariantTracks(masterText, masterUrl);
+  if (!variants.length) return { url: masterUrl, text: masterText };
+  const preferred =
+    findVideoTrackForQuality(variants, "720p") ||
+    findVideoTrackForQuality(variants, "480p") ||
+    variants[0];
+  const mediaUrl = preferred?.url || masterUrl;
+  return { url: mediaUrl, text: await readRemoteText(mediaUrl, signal) };
+}
+
+async function downloadHlsToAppCache({ hlsUrl, targetDir, manifestPath, onProgress, scope }) {
+  const FileSystem = scope.fs;
+  const cleanTargetDir = String(targetDir || "").replace(/\/+$/, "");
+  const parentDir = cleanTargetDir.slice(0, cleanTargetDir.lastIndexOf("/") + 1);
+  const tempDir = `${parentDir}${cleanTargetDir.slice(cleanTargetDir.lastIndexOf("/") + 1)}_partial_${Date.now()}/`;
+  const tempManifestPath = `${tempDir}index.m3u8`;
+  await FileSystem.deleteAsync(tempDir, { idempotent: true }).catch(() => {});
+  await FileSystem.makeDirectoryAsync(tempDir, { intermediates: true });
+  const { url: mediaPlaylistUrl, text } = await selectHlsMediaPlaylist(hlsUrl, scope.signal);
+  const resourceMap = new Map();
+  const resourceUrls = [];
+  const registerResource = (absoluteUrl, fallbackExtension = "ts") => {
+    if (!absoluteUrl) return "";
+    if (resourceMap.has(absoluteUrl)) return resourceMap.get(absoluteUrl);
+    const filename = `part-${String(resourceUrls.length + 1).padStart(4, "0")}.${extensionForDownloadResource(absoluteUrl, fallbackExtension)}`;
+    resourceMap.set(absoluteUrl, filename);
+    resourceUrls.push({ url: absoluteUrl, filename });
+    return filename;
+  };
+  const rewrittenLines = String(text || "").split(/\r?\n/).map(line => {
+    const trimmed = line.trim();
+    if (!trimmed) return line;
+    if (trimmed.startsWith("#EXT-X-KEY") || trimmed.startsWith("#EXT-X-MAP")) {
+      return rewriteHlsAttributeUris(line, mediaPlaylistUrl, registerResource);
+    }
+    if (trimmed.startsWith("#")) return line;
+    const absolute = absoluteVideoTrackUrl(trimmed, mediaPlaylistUrl);
+    return absolute ? registerResource(absolute, extensionForDownloadResource(absolute, "ts")) : line;
+  });
+  if (!resourceUrls.length) throw new Error("No downloadable HLS segments were found.");
+  try {
+    let completed = 0;
+    for (const resource of resourceUrls) {
+      const targetPath = `${tempDir}${resource.filename}`;
+      const dl = FileSystem.createDownloadResumable(resource.url, targetPath, {}, () => {});
+      const result = await dl.downloadAsync();
+      if (result?.status && result.status !== 200) throw new Error(`Segment download failed with ${result.status}`);
+      completed += 1;
+      onProgress?.(completed / resourceUrls.length);
+    }
+    await FileSystem.writeAsStringAsync(tempManifestPath, rewrittenLines.join("\n"));
+    await validateHlsDownloadBundle(FileSystem, tempManifestPath);
+    await FileSystem.deleteAsync(targetDir, { idempotent: true }).catch(() => {});
+    await FileSystem.moveAsync({ from: tempDir, to: targetDir });
+    return createLocalHlsProgressiveFile(FileSystem, manifestPath);
+  } catch (error) {
+    await FileSystem.deleteAsync(tempDir, { idempotent: true }).catch(() => {});
+    throw error;
+  }
+}
+
 function getResumeInfo(course, progressByCourse = {}) {
   const progress = progressByCourse?.[course?._id];
   const videos = Array.isArray(course?.videos) ? course.videos : [];
   const completed = new Set((progress?.completedVideoIds || []).map(String));
   const videoProgress = progress?.videoProgress || {};
-  for (let i = 0; i < videos.length; i++) {
+  const lastIndex = videos.findIndex((video, index) => getVideoKey(video, index) === String(progress?.lastWatchedVideoId || ""));
+  // Resume a partially watched selected lesson even if earlier lessons remain
+  // unfinished. After completion, advance from that lesson before wrapping.
+  const startIndex = lastIndex >= 0 ? lastIndex : 0;
+  for (let offset = 0; offset < videos.length; offset++) {
+    const i = (startIndex + offset) % videos.length;
     const key = getVideoKey(videos[i], i);
     if (!completed.has(key)) {
       const vp = videoProgress[key];
@@ -2112,15 +2448,15 @@ function progressFromLearningStatus(status, previous = {}) {
   };
 }
 
-function getCourseThumbnailUri(course, preferVertical = false, width = 720) {
-  return getCourseThumbnailUris(course, preferVertical, width)[0] || null;
+function getCourseThumbnailUri(course, preferVertical = false) {
+  return getCourseThumbnailUris(course, preferVertical)[0] || null;
 }
 
-function getCourseThumbnailUris(course, preferVertical = false, width = 720) {
+function getCourseThumbnailUris(course, preferVertical = false) {
   const urls = preferVertical
     ? [course?.thumbnailVerticalUrl, course?.thumbnailUrl]
     : [course?.thumbnailUrl, course?.thumbnailVerticalUrl];
-  return [...new Set(urls.flatMap(url => getThumbnailUrlCandidates(url, width)))];
+  return [...new Set(urls.flatMap(url => getThumbnailUrlCandidates(url)))];
 }
 
 function getCourseThumbnailAsset(course, preferVertical = false) {
@@ -2133,39 +2469,8 @@ function getCourseThumbnailAsset(course, preferVertical = false) {
 
 function getCourseThumbnailSource(course, preferVertical = false, uriIndex = 0) {
   const uris = getCourseThumbnailUris(course, preferVertical);
-  if (uris[uriIndex]) return { uri: uris[uriIndex], cache: "force-cache" };
+  if (uris[uriIndex]) return { uri: uris[uriIndex] };
   return getCourseThumbnailAsset(course, preferVertical);
-}
-
-const prefetchedThumbnailUrls = new Set();
-const loadedThumbnailUrls = new Set();
-const resolvedCourseThumbnailUrls = new Map();
-
-function courseThumbnailCacheKey(course, preferVertical) {
-  const courseId = course?._id || course?.id || course?.slug || course?.title || "course";
-  return `${courseId}:${preferVertical ? "vertical" : "landscape"}`;
-}
-
-function thumbnailCandidateIndex(candidates, rememberedUrl) {
-  if (!rememberedUrl) return 0;
-  const rememberedIndex = candidates.indexOf(rememberedUrl);
-  return rememberedIndex >= 0 ? rememberedIndex : 0;
-}
-
-function prefetchCourseThumbnails(courses, limit = 8) {
-  const urls = (Array.isArray(courses) ? courses : [])
-    .slice(0, limit)
-    .map(course => getCourseThumbnailUri(course, false, 720))
-    .filter(Boolean);
-  for (const url of urls) {
-    if (prefetchedThumbnailUrls.has(url)) continue;
-    prefetchedThumbnailUrls.add(url);
-    Image.prefetch(url).catch(() => prefetchedThumbnailUrls.delete(url));
-  }
-  if (prefetchedThumbnailUrls.size > 128) {
-    const oldest = prefetchedThumbnailUrls.values().next().value;
-    prefetchedThumbnailUrls.delete(oldest);
-  }
 }
 
 // ── Shared Components ─────────────────────────────────────────────────────────
@@ -2173,55 +2478,41 @@ function prefetchCourseThumbnails(courses, limit = 8) {
 function ThumbnailBrandBadge({ large = false }) {
   return (
     <View pointerEvents="none" style={[s.thumbnailBrandBadge, large && s.thumbnailBrandBadgeLarge]}>
-      <Ionicons name="school" size={11} color={C.primary} />
-      <Text style={s.thumbnailBrandText}>Skillomate</Text>
+      <Image
+        source={BRAND_LOGOS.dark}
+        style={[s.thumbnailBrandLogo, large && s.thumbnailBrandLogoLarge]}
+        resizeMode="contain"
+        accessibilityIgnoresInvertColors
+      />
     </View>
   );
 }
 
-function CourseThumbnailImageComponent({ course, preferVertical = false }) {
-  const thumbnailKey = courseThumbnailCacheKey(course, preferVertical);
-  const uris = useMemo(() => {
-    const candidates = getCourseThumbnailUris(course, preferVertical, 720);
-    const rememberedUrl = resolvedCourseThumbnailUrls.get(thumbnailKey);
-    return rememberedUrl && !candidates.includes(rememberedUrl)
-      ? [rememberedUrl, ...candidates]
-      : candidates;
-  }, [course?._id, course?.id, course?.slug, course?.title, course?.thumbnailUrl, course?.thumbnailVerticalUrl, preferVertical, thumbnailKey]);
+function CourseThumbnailImage({ course, preferVertical = false }) {
+  const uris = useMemo(
+    () => getCourseThumbnailUris(course, preferVertical),
+    [course?._id, course?.thumbnailUrl, course?.thumbnailVerticalUrl, preferVertical]
+  );
   const asset = getCourseThumbnailAsset(course, preferVertical);
-  const [uriIndex, setUriIndex] = useState(() => (
-    thumbnailCandidateIndex(uris, resolvedCourseThumbnailUrls.get(thumbnailKey))
-  ));
+  const [uriIndex, setUriIndex] = useState(0);
 
   useEffect(() => {
-    setUriIndex(thumbnailCandidateIndex(uris, resolvedCourseThumbnailUrls.get(thumbnailKey)));
-  }, [uris.join("|"), thumbnailKey]);
+    setUriIndex(0);
+  }, [uris.join("|"), course?._id, preferVertical]);
 
-  const resolvedUrl = uris[uriIndex] || "";
-  const source = useMemo(
-    () => resolvedUrl ? { uri: resolvedUrl, cache: "force-cache" } : asset,
-    [asset, resolvedUrl]
-  );
+  const source = uris[uriIndex] ? { uri: uris[uriIndex] } : asset;
   if (!source) return null;
 
   return (
     <View pointerEvents="none" style={StyleSheet.absoluteFill}>
       <Image
+        key={uris[uriIndex] || course?._id || "asset"}
         source={source}
         style={StyleSheet.absoluteFill}
         resizeMode="cover"
-        fadeDuration={0}
-        progressiveRenderingEnabled
-        resizeMethod="resize"
         accessibilityIgnoresInvertColors
-        onLoad={() => {
-          if (!resolvedUrl) return;
-          loadedThumbnailUrls.add(resolvedUrl);
-          resolvedCourseThumbnailUrls.set(thumbnailKey, resolvedUrl);
-        }}
         onError={() => {
-          const failedUrl = resolvedUrl;
-          if (failedUrl) loadedThumbnailUrls.delete(failedUrl);
+          const failedUrl = uris[uriIndex];
           traceImageFailure({
             screen: preferVertical ? "CourseThumbnail.vertical" : "CourseThumbnail.landscape",
             courseId: course?._id || course?.id,
@@ -2236,45 +2527,28 @@ function CourseThumbnailImageComponent({ course, preferVertical = false }) {
   );
 }
 
-const CourseThumbnailImage = React.memo(CourseThumbnailImageComponent, (previous, next) => (
-  previous.preferVertical === next.preferVertical
-  && previous.course?._id === next.course?._id
-  && previous.course?.id === next.course?.id
-  && previous.course?.thumbnailUrl === next.course?.thumbnailUrl
-  && previous.course?.thumbnailVerticalUrl === next.course?.thumbnailVerticalUrl
-  && previous.course?.thumbnailAsset === next.course?.thumbnailAsset
-  && previous.course?.thumbnailVerticalAsset === next.course?.thumbnailVerticalAsset
-));
-
-function RemoteThumbnailImageComponent({ imageUrl, screen, courseId, borderRadius = 8 }) {
-  const candidates = useMemo(() => getThumbnailUrlCandidates(imageUrl, 720), [imageUrl]);
-  const [candidateIndex, setCandidateIndex] = useState(() => (
-    thumbnailCandidateIndex(candidates, candidates.find(url => loadedThumbnailUrls.has(url)))
-  ));
+function RemoteThumbnailImage({ imageUrl, fallbackImageUrl, screen, courseId, borderRadius = 8 }) {
+  const candidates = useMemo(() => [...new Set([
+    ...getThumbnailUrlCandidates(imageUrl, 1000),
+    ...getThumbnailUrlCandidates(fallbackImageUrl, 1000),
+  ])], [imageUrl, fallbackImageUrl]);
+  const [candidateIndex, setCandidateIndex] = useState(0);
 
   useEffect(() => {
-    setCandidateIndex(thumbnailCandidateIndex(candidates, candidates.find(url => loadedThumbnailUrls.has(url))));
+    setCandidateIndex(0);
   }, [candidates.join("|")]);
 
   const resolvedUrl = candidates[candidateIndex];
-  const source = useMemo(
-    () => resolvedUrl ? { uri: resolvedUrl, cache: "force-cache" } : null,
-    [resolvedUrl]
-  );
-  if (!source) return null;
+  if (!resolvedUrl) return null;
 
   return (
     <Image
-      source={source}
+      key={resolvedUrl}
+      source={{ uri: resolvedUrl }}
       style={[StyleSheet.absoluteFill, { borderRadius }]}
       resizeMode="cover"
-      fadeDuration={0}
-      progressiveRenderingEnabled
-      resizeMethod="resize"
       accessibilityIgnoresInvertColors
-      onLoad={() => loadedThumbnailUrls.add(resolvedUrl)}
       onError={() => {
-        loadedThumbnailUrls.delete(resolvedUrl);
         traceImageFailure({
           screen,
           courseId,
@@ -2287,14 +2561,7 @@ function RemoteThumbnailImageComponent({ imageUrl, screen, courseId, borderRadiu
   );
 }
 
-const RemoteThumbnailImage = React.memo(RemoteThumbnailImageComponent, (previous, next) => (
-  previous.imageUrl === next.imageUrl
-  && previous.screen === next.screen
-  && previous.courseId === next.courseId
-  && previous.borderRadius === next.borderRadius
-));
-
-function SkillomateLogo({ size = "md", mode, style }) {
+function SkillomateLogo({ size = "md", mode, style, onPress }) {
   const logoSize = {
     xs: { width: 112, height: 37 },
     sm: { width: 132, height: 44 },
@@ -2302,18 +2569,349 @@ function SkillomateLogo({ size = "md", mode, style }) {
     lg: { width: 190, height: 63 },
   }[size] || { width: 158, height: 53 };
   const logoMode = mode || (C.isDark ? "dark" : "light");
+  const content = (
+    <Image
+      source={BRAND_LOGOS[logoMode === "light" ? "light" : "dark"]}
+      style={s.logoImage}
+      resizeMode="contain"
+      accessibilityIgnoresInvertColors
+    />
+  );
+
+  if (typeof onPress === "function") {
+    return (
+      <TouchableOpacity
+        onPress={onPress}
+        activeOpacity={0.78}
+        style={[s.logoWrap, logoSize, style]}
+        accessibilityRole="button"
+        accessibilityLabel="Go to home"
+      >
+        {content}
+      </TouchableOpacity>
+    );
+  }
 
   return (
-    <View style={[s.logoWrap, logoSize, style]}>
-      <Image
-        source={BRAND_LOGOS[logoMode === "light" ? "light" : "dark"]}
-        style={s.logoImage}
-        resizeMode="contain"
-        accessibilityLabel="Skillomate"
-      />
+    <View style={[s.logoWrap, logoSize, style]} accessible accessibilityLabel="Skillomate">
+      {content}
     </View>
   );
 }
+
+const GlobalEdgeBackGesture = React.forwardRef(function GlobalEdgeBackGesture({
+  children,
+  enabled,
+  onBack,
+  routeKey,
+  collapseHistory = false,
+  backPreview = null,
+}, ref) {
+  const { width: viewportWidth } = useWindowDimensions();
+  const progress = useRef(new Animated.Value(0)).current;
+  const enabledRef = useRef(enabled);
+  const onBackRef = useRef(onBack);
+  const completingRef = useRef(false);
+  const backNavigationPendingRef = useRef(false);
+  const sceneStackRef = useRef(globalEdgeBackMemory.scenes);
+  const [transitionActive, setTransitionActive] = useState(false);
+
+  const sceneStack = sceneStackRef.current;
+  if (sceneStack.length === 0) sceneStack.push({ key: routeKey, element: children });
+  const currentScene = sceneStack[sceneStack.length - 1];
+  if (currentScene?.key === routeKey) {
+    currentScene.element = children;
+  } else if (backNavigationPendingRef.current || globalEdgeBackMemory.backPending) {
+    const targetIndex = sceneStack.map(scene => scene.key).lastIndexOf(routeKey);
+    if (targetIndex >= 0) {
+      sceneStack.splice(targetIndex + 1);
+      sceneStack[targetIndex].element = children;
+    } else {
+      sceneStack.push({ key: routeKey, element: children });
+    }
+    backNavigationPendingRef.current = false;
+    globalEdgeBackMemory.backPending = false;
+  } else if (collapseHistory) {
+    sceneStack.splice(0, sceneStack.length, { key: routeKey, element: children });
+  } else {
+    sceneStack.push({ key: routeKey, element: children });
+    if (sceneStack.length > 24) sceneStack.splice(0, sceneStack.length - 24);
+  }
+
+  const previousScene = sceneStack.length > 1
+    ? sceneStack[sceneStack.length - 2]?.element
+    : null;
+  const destinationScene = backPreview || previousScene;
+
+  useEffect(() => {
+    enabledRef.current = enabled;
+  }, [enabled]);
+  useEffect(() => {
+    onBackRef.current = onBack;
+  }, [onBack]);
+
+  const resetGuide = useCallback(() => {
+    completingRef.current = false;
+    Animated.spring(progress, {
+      toValue: 0,
+      stiffness: 320,
+      damping: 28,
+      mass: 0.72,
+      useNativeDriver: true,
+      isInteraction: false,
+    }).start(({ finished }) => {
+      if (finished) setTransitionActive(false);
+    });
+  }, [progress]);
+
+  const completeGuide = useCallback(() => {
+    if (completingRef.current) return;
+    completingRef.current = true;
+    setTransitionActive(true);
+    Animated.timing(progress, {
+      toValue: 1,
+      duration: 210,
+      easing: Easing.out(Easing.quad),
+      useNativeDriver: true,
+      isInteraction: false,
+    }).start(({ finished }) => {
+      if (!finished) {
+        resetGuide();
+        return;
+      }
+      backNavigationPendingRef.current = true;
+      globalEdgeBackMemory.backPending = true;
+      onBackRef.current?.();
+      requestAnimationFrame(() => {
+        backNavigationPendingRef.current = false;
+        globalEdgeBackMemory.backPending = false;
+        progress.setValue(0);
+        completingRef.current = false;
+        setTransitionActive(false);
+      });
+    });
+  }, [progress, resetGuide]);
+
+  React.useImperativeHandle(ref, () => ({
+    goBack: () => {
+      if (completingRef.current) return false;
+      progress.stopAnimation();
+      completeGuide();
+      return true;
+    },
+  }), [completeGuide, progress]);
+
+  const shouldClaimGesture = useCallback((gesture) => {
+    if (Platform.OS !== "ios" || !enabledRef.current) return false;
+    if (gesture.x0 > GLOBAL_EDGE_BACK_WIDTH) return false;
+    const horizontalDistance = Math.max(0, gesture.dx);
+    const verticalDistance = Math.abs(gesture.dy);
+    if (horizontalDistance < GLOBAL_EDGE_BACK_CLAIM_DISTANCE) return false;
+    return horizontalDistance > Math.max(12, verticalDistance * 1.45);
+  }, []);
+
+  const panResponder = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => false,
+    onStartShouldSetPanResponderCapture: () => false,
+    onMoveShouldSetPanResponder: (_, gesture) => shouldClaimGesture(gesture),
+    onMoveShouldSetPanResponderCapture: (_, gesture) => shouldClaimGesture(gesture),
+    onPanResponderGrant: () => {
+      progress.stopAnimation();
+      completingRef.current = false;
+      setTransitionActive(true);
+    },
+    onPanResponderMove: (_, gesture) => {
+      const distance = Math.max(0, gesture.dx);
+      const ratio = Math.max(0, Math.min(1, distance / Math.max(viewportWidth, 1)));
+      progress.setValue(ratio);
+    },
+    onPanResponderRelease: (_, gesture) => {
+      const distance = Math.max(0, gesture.dx);
+      const shouldGoBack =
+        distance >= GLOBAL_EDGE_BACK_RELEASE_DISTANCE ||
+        (gesture.vx >= GLOBAL_EDGE_BACK_RELEASE_VELOCITY && distance >= GLOBAL_EDGE_BACK_RELEASE_VELOCITY_DISTANCE);
+      if (shouldGoBack) completeGuide();
+      else resetGuide();
+    },
+    onPanResponderTerminate: resetGuide,
+    onPanResponderTerminationRequest: () => false,
+    onShouldBlockNativeResponder: () => false,
+  }), [completeGuide, progress, resetGuide, shouldClaimGesture, viewportWidth]);
+
+  if (Platform.OS !== "ios") return children;
+
+  return (
+    <View style={s.globalEdgeBackRoot} {...panResponder.panHandlers}>
+      <View
+        collapsable={false}
+        pointerEvents="none"
+        accessibilityElementsHidden
+        importantForAccessibility="no-hide-descendants"
+        style={s.globalEdgeBackUnderlay}
+      >
+        <View style={s.globalEdgeBackDestination} collapsable={false}>
+          {destinationScene || (
+            <View style={s.globalEdgeBackFallback} />
+          )}
+        </View>
+      </View>
+      <Animated.View
+        collapsable={false}
+        style={[
+          s.globalEdgeBackSurface,
+          {
+            transform: [
+              {
+                translateX: progress.interpolate({
+                  inputRange: [0, 1],
+                  outputRange: [0, viewportWidth],
+                  extrapolate: "clamp",
+                }),
+              },
+            ],
+          },
+        ]}
+      >
+        <View style={[s.globalEdgeBackContent, transitionActive && s.globalEdgeBackContentActive]}>
+          {children}
+        </View>
+      </Animated.View>
+    </View>
+  );
+});
+
+const InteractiveBackPager = React.forwardRef(function InteractiveBackPager({
+  destination,
+  children,
+  onBack,
+  routeKey,
+}, ref) {
+  const { width: viewportWidth } = useWindowDimensions();
+  const progress = useRef(new Animated.Value(0)).current;
+  const completingRef = useRef(false);
+  const onBackRef = useRef(onBack);
+  const [transitionActive, setTransitionActive] = useState(false);
+
+  useEffect(() => {
+    onBackRef.current = onBack;
+  }, [onBack]);
+  useEffect(() => {
+    completingRef.current = false;
+    progress.setValue(0);
+    setTransitionActive(false);
+  }, [progress, routeKey]);
+
+  const reset = useCallback(() => {
+    completingRef.current = false;
+    Animated.spring(progress, {
+      toValue: 0,
+      stiffness: 320,
+      damping: 28,
+      mass: 0.72,
+      useNativeDriver: true,
+      isInteraction: false,
+    }).start(({ finished }) => {
+      if (finished) setTransitionActive(false);
+    });
+  }, [progress]);
+
+  const complete = useCallback(() => {
+    if (completingRef.current) return false;
+    completingRef.current = true;
+    setTransitionActive(true);
+    Animated.timing(progress, {
+      toValue: 1,
+      duration: 210,
+      easing: Easing.out(Easing.quad),
+      useNativeDriver: true,
+      isInteraction: false,
+    }).start(({ finished }) => {
+      if (!finished) {
+        reset();
+        return;
+      }
+      onBackRef.current?.();
+    });
+    return true;
+  }, [progress, reset]);
+
+  React.useImperativeHandle(ref, () => ({
+    goBack: () => {
+      if (completingRef.current) return false;
+      progress.stopAnimation();
+      return complete();
+    },
+  }), [complete, progress]);
+
+  const shouldClaimGesture = useCallback((gesture) => {
+    if (Platform.OS !== "ios") return false;
+    if (gesture.x0 > GLOBAL_EDGE_BACK_WIDTH) return false;
+    const horizontalDistance = Math.max(0, gesture.dx);
+    const verticalDistance = Math.abs(gesture.dy);
+    if (horizontalDistance < GLOBAL_EDGE_BACK_CLAIM_DISTANCE) return false;
+    return horizontalDistance > Math.max(12, verticalDistance * 1.45);
+  }, []);
+
+  const panResponder = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => false,
+    onStartShouldSetPanResponderCapture: () => false,
+    onMoveShouldSetPanResponder: (_, gesture) => shouldClaimGesture(gesture),
+    onMoveShouldSetPanResponderCapture: (_, gesture) => shouldClaimGesture(gesture),
+    onPanResponderGrant: () => {
+      progress.stopAnimation();
+      completingRef.current = false;
+      setTransitionActive(true);
+    },
+    onPanResponderMove: (_, gesture) => {
+      progress.setValue(Math.max(0, Math.min(1, gesture.dx / Math.max(viewportWidth, 1))));
+    },
+    onPanResponderRelease: (_, gesture) => {
+      const distance = Math.max(0, gesture.dx);
+      const shouldGoBack =
+        distance >= GLOBAL_EDGE_BACK_RELEASE_DISTANCE ||
+        (gesture.vx >= GLOBAL_EDGE_BACK_RELEASE_VELOCITY && distance >= GLOBAL_EDGE_BACK_RELEASE_VELOCITY_DISTANCE);
+      if (shouldGoBack) complete();
+      else reset();
+    },
+    onPanResponderTerminate: reset,
+    onPanResponderTerminationRequest: () => false,
+    onShouldBlockNativeResponder: () => false,
+  }), [complete, progress, reset, shouldClaimGesture, viewportWidth]);
+
+  return (
+    <View style={s.interactiveBackPager}>
+      <Animated.View
+        collapsable={false}
+        style={[
+          s.interactiveBackTrack,
+          { width: viewportWidth * 2 },
+          {
+            transform: [{
+              translateX: progress.interpolate({
+                inputRange: [0, 1],
+                outputRange: [-viewportWidth, 0],
+                extrapolate: "clamp",
+              }),
+            }],
+          },
+        ]}
+        {...(Platform.OS === "ios" ? panResponder.panHandlers : {})}
+      >
+        <View
+          style={[s.interactiveBackPage, { width: viewportWidth }]}
+          pointerEvents="none"
+          accessibilityElementsHidden={!transitionActive}
+          importantForAccessibility={transitionActive ? "auto" : "no-hide-descendants"}
+        >
+          {destination}
+        </View>
+        <View style={[s.interactiveBackPage, { width: viewportWidth }]}>
+          {children}
+        </View>
+      </Animated.View>
+    </View>
+  );
+});
 
 function StepBar({ current }) {
   return (
@@ -2471,9 +3069,8 @@ function PasswordResetModal({
               label="Registered mobile number"
               placeholder="Enter 10-digit number"
               value={mobile}
-              onChangeText={value => onMobileChange(value.replace(/[^0-9]/g, ""))}
+              onChangeText={value => onMobileChange(normalizeIndianMobileInput(value))}
               keyboardType="phone-pad"
-              maxLength={10}
               autoComplete="tel"
               accessibilityLabel="Registered mobile number"
             />
@@ -2624,7 +3221,7 @@ function Badge({ label, color }) {
 }
 
 function appleSubscriptionPriceCopy(appleSubscription) {
-  const storeName = Platform.OS === "ios" ? "App Store" : "Google Play";
+  const storeName = appleSubscription?.isMock ? "Test payment" : Platform.OS === "ios" ? "App Store" : "Google Play";
   const recurring = appleSubscription?.localizedPrice
     ? `${appleSubscription.localizedPrice} per ${appleSubscription.period || "month"}`
     : appleSubscription?.productLoadStatus === "loading"
@@ -2640,6 +3237,18 @@ function appleSubscriptionPriceCopy(appleSubscription) {
   };
 }
 
+function subscriptionSourceLabel(entitlementSource) {
+  return {
+    apple: "App Store",
+    google_play: "Google Play",
+    legacy: "Skillomate web billing",
+    razorpay: "Skillomate web billing",
+    phonepe: "Skillomate web billing",
+    admin: "Skillomate",
+    razorpay_grace: "Skillomate web billing",
+  }[entitlementSource] || "Skillomate";
+}
+
 function UpgradeModal({
   visible,
   onClose,
@@ -2648,6 +3257,12 @@ function UpgradeModal({
   onOpenTerms,
   onOpenPrivacy,
 }) {
+  const [refreshingAccess, setRefreshingAccess] = useState(false);
+  const [refreshMessage, setRefreshMessage] = useState("");
+  const accessRefreshInFlight = useRef(false);
+  useEffect(() => {
+    if (visible) setRefreshMessage("");
+  }, [visible]);
   const FEATURES = [
     "Certificate of Completion",
     "Ad-free learning experience",
@@ -2655,8 +3270,8 @@ function UpgradeModal({
     "Exclusive AI workshops",
   ];
   const isIOS = Platform.OS === "ios";
-  const storeName = isIOS ? "App Store" : "Google Play";
-  const purchaseBusy = Boolean(appleSubscription?.working);
+  const storeName = appleSubscription?.isMock ? "Test payment" : isIOS ? "App Store" : "Google Play";
+  const purchaseBusy = Boolean(appleSubscription?.working) || refreshingAccess;
   const purchaseReady = appleSubscription?.purchaseReady ?? Boolean(
     appleSubscription?.product && appleSubscription?.entitlement?.appAccountToken
   );
@@ -2666,6 +3281,30 @@ function UpgradeModal({
     onClose?.();
     onOpenSubscription?.();
   };
+
+  async function refreshAccess() {
+    if (accessRefreshInFlight.current || appleSubscription?.working) return;
+    if (typeof appleSubscription?.refreshAccess !== "function") {
+      openSubscriptionDetails();
+      return;
+    }
+    accessRefreshInFlight.current = true;
+    setRefreshingAccess(true);
+    setRefreshMessage("");
+    try {
+      const entitlement = await appleSubscription.refreshAccess();
+      if (subscriptionPresentation(entitlement).active) {
+        onClose?.();
+      } else {
+        setRefreshMessage("No active membership found for this account. If you already paid, restore your purchases or sign in with the account you used to subscribe.");
+      }
+    } catch (_) {
+      setRefreshMessage("Could not refresh access. Check your connection and try again.");
+    } finally {
+      accessRefreshInFlight.current = false;
+      setRefreshingAccess(false);
+    }
+  }
 
   return (
     <Modal visible={visible} transparent animationType="slide" onRequestClose={onClose}>
@@ -2727,7 +3366,9 @@ function UpgradeModal({
                   <ActivityIndicator color={C.primary} style={{ marginVertical: 8 }} />
                 ) : null}
                 <Text style={s.upgradePriceNote}>
-                  {isIOS
+                  {appleSubscription?.isMock
+                    ? "TEST PAYMENT · Sample price only. No money is charged and premium access stays unchanged."
+                    : isIOS
                     ? "Payment is charged to your Apple ID at confirmation. The subscription renews automatically unless cancelled at least 24 hours before the current period ends. Manage or cancel it in Apple ID settings."
                     : "Charged to your Google Play account. Renews automatically until cancelled in Google Play."
                   }
@@ -2780,8 +3421,28 @@ function UpgradeModal({
                   accessibilityState={{ disabled: purchaseBusy, busy: purchaseBusy }}
                 >
                   <Ionicons name="refresh" size={17} color={C.primary} />
-                  <Text style={s.upgradeRestoreBtnText}>Restore Purchases</Text>
+                  <Text style={s.upgradeRestoreBtnText}>{appleSubscription?.isMock ? "Test Restore" : "Restore Purchases"}</Text>
                 </TouchableOpacity>
+
+                <Text style={[s.iosMembershipText, { marginTop: 12, textAlign: "center" }]}>
+                  Already subscribed? Restore a store purchase, or refresh access for an existing Skillomate membership.
+                </Text>
+                <TouchableOpacity
+                  onPress={refreshAccess}
+                  disabled={purchaseBusy}
+                  style={[s.upgradeRestoreBtn, purchaseBusy && { opacity: 0.55 }]}
+                  accessibilityRole="button"
+                  accessibilityLabel="Refresh membership access"
+                  accessibilityState={{ disabled: purchaseBusy, busy: refreshingAccess }}
+                >
+                  {refreshingAccess ? <ActivityIndicator color={C.primary} /> : <Ionicons name="refresh" size={17} color={C.primary} />}
+                  <Text style={s.upgradeRestoreBtnText}>{refreshingAccess ? "Checking Access…" : "Refresh Access"}</Text>
+                </TouchableOpacity>
+                {!!refreshMessage && (
+                  <Text style={[s.iosMembershipText, { marginTop: 10, textAlign: "center" }]} accessibilityLiveRegion="polite">
+                    {refreshMessage}
+                  </Text>
+                )}
 
                 <View style={s.upgradeLegalRow}>
                   <TouchableOpacity onPress={onOpenTerms} accessibilityRole="link" accessibilityLabel="Read subscription Terms of Use">
@@ -2971,7 +3632,7 @@ function NotificationPreviewModal({ visible, items: notificationItems = [], load
               <View style={s.notificationIcon}>
                 <Ionicons name={item.icon} size={19} color={C.primary} />
               </View>
-              <View style={{ flex: 1 }}>
+              <View style={s.descriptionHeaderText}>
                 <View style={s.notificationItemTop}>
                   <Text style={s.notificationItemTitle} numberOfLines={1}>{item.title}</Text>
                   <Text style={s.notificationTime}>{item.time}</Text>
@@ -3025,11 +3686,13 @@ async function submitProblemReportFromApp({ user, category, message, route = "ho
 }
 
 function ProblemReportModal({ visible, onClose, user, route = "home" }) {
+  const { height: windowHeight } = useWindowDimensions();
   const [category, setCategory] = useState("technical");
   const [message, setMessage] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [reference, setReference] = useState("");
+  const reportSheetMaxHeight = Math.round(windowHeight * (Platform.OS === "android" ? 0.82 : 0.92));
 
   useEffect(() => {
     if (!visible) {
@@ -3063,9 +3726,13 @@ function ProblemReportModal({ visible, onClose, user, route = "home" }) {
 
   return (
     <Modal visible={visible} transparent animationType="fade" onRequestClose={() => { if (!busy) onClose?.(); }}>
-      <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : undefined} style={s.reportOverlay}>
+      <KeyboardAvoidingView
+        behavior={Platform.OS === "ios" ? "padding" : "height"}
+        keyboardVerticalOffset={Platform.OS === "android" ? (StatusBar.currentHeight || 0) : 0}
+        style={s.reportOverlay}
+      >
         <Pressable style={StyleSheet.absoluteFill} onPress={busy ? undefined : onClose} accessible={false} />
-        <View style={s.reportSheet}>
+        <View style={[s.reportSheet, { maxHeight: reportSheetMaxHeight }]}>
           <View style={s.reportHeader}>
             <View style={s.reportMark}>
               <Ionicons name="flag-outline" size={24} color="#FFFFFF" />
@@ -3097,7 +3764,13 @@ function ProblemReportModal({ visible, onClose, user, route = "home" }) {
               </TouchableOpacity>
             </View>
           ) : (
-            <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
+            <ScrollView
+              style={s.reportScroll}
+              contentContainerStyle={s.reportScrollContent}
+              keyboardShouldPersistTaps="always"
+              keyboardDismissMode="interactive"
+              showsVerticalScrollIndicator={false}
+            >
               <Text style={s.reportDescription}>
                 Tell us what went wrong. We automatically include this app screen and basic device details, never passwords or payment information.
               </Text>
@@ -3131,7 +3804,7 @@ function ProblemReportModal({ visible, onClose, user, route = "home" }) {
                 multiline
                 maxLength={3000}
                 placeholder="Describe what you were trying to do and what happened instead..."
-                placeholderTextColor={C.textMuted}
+                placeholderTextColor={C.textSub}
                 style={s.reportTextArea}
                 textAlignVertical="top"
                 accessibilityLabel="Describe the problem"
@@ -3172,179 +3845,107 @@ function NavIcon({ icon, color, size = 20 }) {
   return <Ionicons name={`${icon}-outline`} size={size} color={color} />;
 }
 
-function GenieBackRoute({
-  children,
-  onBack,
-  gestureEnabled = true,
-  origin = null,
-  onTouchStartCapture,
-  motion = "default",
-  transparentHost = false,
-  animateOnMount = true,
-}) {
-  const { width, height } = useWindowDimensions();
-  const reduceMotion = useReducedMotion();
-  const originSnapshot = useRef(origin).current;
-  const routeOrigin = resolveRouteOrigin(originSnapshot, width, height);
-  const reveal = useRef(new Animated.Value(reduceMotion || !animateOnMount ? 1 : 0)).current;
-  const swipeX = useRef(new Animated.Value(0)).current;
-  const closingRef = useRef(false);
-  const mountedRef = useRef(true);
-
-  useEffect(() => {
-    mountedRef.current = true;
-    closingRef.current = false;
-    swipeX.setValue(0);
-    reveal.stopAnimation();
-    if (reduceMotion || !animateOnMount) {
-      reveal.setValue(1);
-      return () => { mountedRef.current = false; };
-    }
-    reveal.setValue(0);
-    const opening = motion === "player"
-      ? Animated.timing(reveal, {
-        toValue: 1,
-        duration: 440,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true,
-        isInteraction: false,
-      })
-      : Animated.spring(reveal, {
-        toValue: 1,
-        damping: 24,
-        stiffness: 290,
-        mass: 0.72,
-        restDisplacementThreshold: 0.001,
-        restSpeedThreshold: 0.01,
-        useNativeDriver: true,
-        isInteraction: false,
-      });
-    opening.start();
-    return () => {
-      mountedRef.current = false;
-      reveal.stopAnimation();
-      swipeX.stopAnimation();
-    };
-  }, [animateOnMount, motion, reduceMotion, reveal, swipeX]);
-
-  const finishBack = useCallback(() => {
-    if (!mountedRef.current) return;
-    onBack?.();
-  }, [onBack]);
-
-  const closeRoute = useCallback(() => {
-    if (closingRef.current) return;
-    closingRef.current = true;
-    if (reduceMotion) {
-      finishBack();
-      return;
-    }
-    Animated.timing(reveal, {
-      toValue: 0,
-      duration: 230,
-      easing: Easing.in(Easing.cubic),
-      useNativeDriver: true,
-      isInteraction: false,
-    }).start(({ finished }) => {
-      if (finished) finishBack();
-      else closingRef.current = false;
-    });
-  }, [finishBack, reduceMotion, reveal]);
-
-  const edgeBackResponder = useMemo(() => PanResponder.create({
-    onMoveShouldSetPanResponderCapture: (_event, gesture) => (
-      gestureEnabled && !closingRef.current && shouldCaptureBackSwipe(gesture)
-    ),
-    onPanResponderGrant: () => {
-      reveal.stopAnimation();
-      reveal.setValue(1);
-      swipeX.stopAnimation();
-    },
-    onPanResponderMove: (_event, gesture) => {
-      swipeX.setValue(clampBackSwipe(gesture.dx, width));
-    },
-    onPanResponderRelease: (_event, gesture) => {
-      if (shouldCompleteBackSwipe({ ...gesture, width })) {
-        closingRef.current = true;
-        Animated.timing(swipeX, {
-          toValue: width,
-          duration: Math.max(130, Math.min(260, (width - clampBackSwipe(gesture.dx, width)) * 0.55)),
-          easing: Easing.out(Easing.cubic),
-          useNativeDriver: true,
-          isInteraction: false,
-        }).start(({ finished }) => {
-          if (finished) finishBack();
-          else closingRef.current = false;
-        });
-        return;
-      }
-      Animated.spring(swipeX, {
-        toValue: 0,
-        damping: 25,
-        stiffness: 320,
-        mass: 0.7,
-        useNativeDriver: true,
-        isInteraction: false,
-      }).start();
-    },
-    onPanResponderTerminate: () => {
-      Animated.spring(swipeX, {
-        toValue: 0,
-        damping: 25,
-        stiffness: 320,
-        mass: 0.7,
-        useNativeDriver: true,
-        isInteraction: false,
-      }).start();
-    },
-    onPanResponderTerminationRequest: () => false,
-  }), [finishBack, gestureEnabled, reveal, swipeX, width]);
-
-  const scaleX = reveal.interpolate({
-    inputRange: [0, 0.66, 1], outputRange: [0.16, 1.035, 1], extrapolate: "clamp",
-  });
-  const scaleY = reveal.interpolate({
-    inputRange: [0, 0.72, 1], outputRange: [0.055, 1.014, 1], extrapolate: "clamp",
-  });
-  const opacity = reveal.interpolate({
-    inputRange: [0, 0.12, 0.3, 1], outputRange: [0, 0.5, 1, 1], extrapolate: "clamp",
-  });
-  const edgeTilt = reveal.interpolate({
-    inputRange: [0, 0.58, 1],
-    outputRange: [routeOrigin.x < width / 2 ? "-4deg" : "4deg", "0.5deg", "0deg"],
-    extrapolate: "clamp",
-  });
-  const rendered = typeof children === "function" ? children(closeRoute) : children;
-
-  return (
-    <View
-      style={[s.genieRouteHost, transparentHost && s.genieRouteHostTransparent]}
-      onTouchStartCapture={onTouchStartCapture}
-    >
-      <Animated.View
-        style={[
-          s.genieRouteSurface,
-          {
-            opacity,
-            transformOrigin: [routeOrigin.x, routeOrigin.y, 0],
-            transform: [
-              { perspective: 900 },
-              { translateX: swipeX },
-              { scaleX },
-              { scaleY },
-              { rotateY: edgeTilt },
-            ],
-          },
-        ]}
-        {...edgeBackResponder.panHandlers}
-      >
-        {rendered}
-      </Animated.View>
-    </View>
-  );
+function normalizeSearchText(value) {
+  return String(value || "")
+    .toLowerCase()
+    .replace(/%20/g, " ")
+    .replace(/film\s*making|filmmaking/g, "film making filmmaking video cinema movie")
+    .replace(/ai\s*film/g, "ai film filmmaking video cinema movie")
+    .replace(/provacy|privcy/g, "privacy")
+    .replace(/[^a-z0-9]+/g, " ")
+    .trim();
 }
 
+function matchesSearchQuery(item, searchTerms = []) {
+  const haystack = normalizeSearchText(`${item?.title || ""} ${item?.subtitle || ""} ${item?.keywords || ""}`);
+  return searchTerms.every(term => haystack.includes(term));
+}
 
+function isInternalIdentifier(value) {
+  const text = String(value || "").trim();
+  return /^[a-f0-9]{24}$/i.test(text) || /^[a-f0-9]{16,}$/i.test(text);
+}
+
+function getCourseCategoryName(course) {
+  const rawCategory = typeof course?.category === "string"
+    ? course.category
+    : course?.category?.name || course?.category?.title || "";
+  const categoryName = String(rawCategory || "").replace(/\s+/g, " ").trim();
+  return categoryName && !isInternalIdentifier(categoryName) ? categoryName : "";
+}
+
+function BottomNavItem({ item, isActive, inactiveColor, forceDark, onBeforePress }) {
+  const reduceMotion = useReducedMotionPreference();
+  const activeMotion = useRef(new Animated.Value(isActive ? 1 : 0)).current;
+
+  useEffect(() => {
+    Animated.timing(activeMotion, {
+      toValue: isActive ? 1 : 0,
+      duration: reduceMotion ? 0 : 180,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+    }).start();
+  }, [activeMotion, isActive, reduceMotion]);
+
+  useEffect(() => () => activeMotion.stopAnimation(), [activeMotion]);
+
+  const activeScale = activeMotion.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.96, 1],
+  });
+  const activeOpacity = activeMotion.interpolate({
+    inputRange: [0, 1],
+    outputRange: [0.78, 1],
+  });
+
+  return (
+    <Pressable
+      onPress={() => {
+        onBeforePress?.(item);
+        item.fn?.();
+      }}
+      android_ripple={{ color: C.isDark ? "rgba(231,188,104,0.12)" : "rgba(197,139,42,0.12)", borderless: false }}
+      style={({ pressed }) => [s.bottomTab, pressed && s.bottomTabPressed]}
+      accessibilityRole="button"
+      accessibilityLabel={item.label}
+      accessibilityState={{ selected: isActive }}
+    >
+      <Animated.View
+        pointerEvents="none"
+        style={[
+          s.bottomTabMotion,
+          {
+            opacity: activeOpacity,
+            transform: [{ scale: activeScale }],
+          },
+        ]}
+      >
+        <View style={[s.bottomTabIcon, isActive && s.bottomTabIconActive]}>
+          <NavIcon icon={item.icon} color={isActive ? C.primary : inactiveColor} />
+        </View>
+        <Text
+          style={[
+            s.bottomTabLabel,
+            forceDark && { color: "#AAA297" },
+            isActive && { color: C.primary },
+          ]}
+          numberOfLines={1}
+        >
+          {item.label}
+        </Text>
+        <Animated.View
+          style={[
+            s.bottomTabIndicator,
+            {
+              opacity: activeMotion,
+              transform: [{ scaleX: activeMotion }],
+            },
+          ]}
+        />
+      </Animated.View>
+    </Pressable>
+  );
+}
 
 function BottomNav({
   active,
@@ -3357,64 +3958,20 @@ function BottomNav({
   forceDark = false,
   persistent = false,
   searchReferences: searchReferencesOverride = null,
-  searchPlaceholder = "Search this page",
+  searchPlaceholder = "Search courses",
 }) {
+  const { width: navViewportWidth } = useWindowDimensions();
+  const appSearchReferences = useContext(AppSearchReferencesContext);
   const rootTabSwipe = React.useContext(RootTabSwipeContext);
-  const insets = useSafeAreaInsets();
-  const { width: windowWidth, height: windowHeight } = useWindowDimensions();
-  const compactLandscape = windowWidth > windowHeight && windowHeight < 520;
-  const [reduceMotion, setReduceMotion] = useState(false);
   const [searchOpen, setSearchOpen] = useState(false);
   const [navSearchText, setNavSearchText] = useState("");
-  const [navContentWidth, setNavContentWidth] = useState(0);
+  const [recentSearches, setRecentSearches] = useState([]);
   const navSearchInputRef = useRef(null);
   const bottomNavRef = useRef(null);
-  const navTabsRef = useRef(null);
-  const navRowWindowXRef = useRef(null);
-  const navDragActiveRef = useRef(false);
-  const touchValidRef = useRef(false);
-  const lastDragSlotRef = useRef(0);
+  const isTabletNav = navViewportWidth >= 768;
+  const tabletNavWidth = Math.max(320, Math.min(navViewportWidth - 72, searchOpen ? 920 : 760));
+  const keyboardVisibleRef = useRef(false);
   const keyboardLiftAnim = useRef(new Animated.Value(0)).current;
-  const initialRootIndex = Math.max(0, ROOT_TAB_ORDER.indexOf(active));
-  const initialSlot = mapPagerProgressToNavSlot(initialRootIndex);
-  const [previewSlot, setPreviewSlot] = useState(initialSlot);
-  const [nativeSelection, setNativeSelection] = useState({ index: initialSlot, revision: 0 });
-  const navPosition = useRef(new Animated.Value(initialSlot)).current;
-  const navMagnify = useRef(new Animated.Value(0)).current;
-  const navStretch = useRef(new Animated.Value(0)).current;
-  const lensMotion = useMemo(() => createCapsuleMotion({
-    Animated, Easing, position: navPosition, expansion: navMagnify, stretch: navStretch, initialSlot,
-    onPreviewSlotChange: setPreviewSlot,
-  }), [navPosition, navMagnify, navStretch]);
-
-  useEffect(() => {
-    let mounted = true;
-    AccessibilityInfo.isReduceMotionEnabled?.().then(value => {
-      if (mounted) setReduceMotion(Boolean(value));
-    });
-    const subscription = AccessibilityInfo.addEventListener?.("reduceMotionChanged", value => {
-      setReduceMotion(Boolean(value));
-    });
-    return () => { mounted = false; subscription?.remove?.(); };
-  }, []);
-  useEffect(() => {
-    lensMotion.setReducedMotion(reduceMotion);
-  }, [lensMotion, reduceMotion]);
-  useEffect(() => () => lensMotion.dispose(), [lensMotion]);
-  useEffect(() => {
-    const index = ROOT_TAB_ORDER.indexOf(active);
-    if (index >= 0) {
-      const slot = mapPagerProgressToNavSlot(index);
-      lensMotion.sync(slot);
-      setNativeSelection(previous => previous.index === slot ? previous : { index: slot, revision: previous.revision + 1 });
-    }
-  }, [active, lensMotion]);
-  useEffect(() => {
-    if (!searchOpen) return;
-    touchValidRef.current = false;
-    navDragActiveRef.current = false;
-    lensMotion.reset(mapPagerProgressToNavSlot(Math.max(0, ROOT_TAB_ORDER.indexOf(active))));
-  }, [active, lensMotion, searchOpen]);
   const animateKeyboardLift = useCallback((lift = 0, duration = 180) => {
     Animated.timing(keyboardLiftAnim, {
       toValue: -Math.max(0, lift),
@@ -3429,10 +3986,15 @@ function BottomNav({
       return;
     }
     const keyboardHeight = Number(event?.endCoordinates?.height) || 0;
+    if (Platform.OS === "android") {
+      animateKeyboardLift(keyboardHeight, event?.duration ?? 120);
+      return;
+    }
     const keyboardScreenY = Number(event?.endCoordinates?.screenY);
+    const screenSize = Dimensions.get("screen");
     const keyboardTop = Number.isFinite(keyboardScreenY) && keyboardScreenY > 0
       ? keyboardScreenY
-      : Dimensions.get("screen").height - keyboardHeight;
+      : screenSize.height - keyboardHeight;
     const gap = Platform.OS === "ios" ? 8 : 10;
     const duration = event?.duration ?? (Platform.OS === "ios" ? 240 : 180);
     requestAnimationFrame(() => {
@@ -3456,26 +4018,73 @@ function BottomNav({
     return () => clearTimeout(timer);
   }, [searchOpen]);
   useEffect(() => {
+    if (!searchOpen || !rootTabSwipe?.begin || !rootTabSwipe?.end) return undefined;
+    rootTabSwipe.begin();
+    return () => rootTabSwipe.end();
+  }, [rootTabSwipe, searchOpen]);
+  useEffect(() => {
+    rootTabSwipe?.setSearchActive?.(searchOpen);
+    return () => rootTabSwipe?.setSearchActive?.(false);
+  }, [rootTabSwipe, searchOpen]);
+  useEffect(() => {
+    if (!searchOpen) return undefined;
+    let mounted = true;
+    AsyncStorage.getItem(SEARCH_HISTORY_STORAGE_KEY)
+      .then(value => {
+        if (!mounted) return;
+        const parsed = JSON.parse(value || "[]");
+        setRecentSearches(Array.isArray(parsed) ? parsed.filter(Boolean).slice(0, 6) : []);
+      })
+      .catch(() => {});
+    return () => { mounted = false; };
+  }, [searchOpen]);
+  useEffect(() => {
     if (!searchOpen) {
+      keyboardVisibleRef.current = false;
       animateKeyboardLift(0, 160);
       return undefined;
     }
     const showEvent = Platform.OS === "ios" ? "keyboardWillShow" : "keyboardDidShow";
     const hideEvent = Platform.OS === "ios" ? "keyboardWillHide" : "keyboardDidHide";
-    const showSub = Keyboard.addListener(showEvent, updateKeyboardLift);
-    const hideSub = Keyboard.addListener(hideEvent, event => animateKeyboardLift(0, event?.duration));
+    const showSub = Keyboard.addListener(showEvent, event => {
+      keyboardVisibleRef.current = true;
+      updateKeyboardLift(event);
+    });
+    const hideSub = Keyboard.addListener(hideEvent, event => {
+      keyboardVisibleRef.current = false;
+      animateKeyboardLift(0, event?.duration);
+    });
     const currentKeyboard = Keyboard.metrics?.();
-    if (currentKeyboard?.height) {
+    const screenSize = Dimensions.get("screen");
+    const keyboardTop = Number(currentKeyboard?.screenY);
+    const hasUsableKeyboardFrame = currentKeyboard?.height && Number.isFinite(keyboardTop) && keyboardTop < screenSize.height - 80;
+    if (hasUsableKeyboardFrame) {
+      keyboardVisibleRef.current = true;
       updateKeyboardLift({ endCoordinates: currentKeyboard, duration: 160 });
+    } else {
+      animateKeyboardLift(0, 120);
     }
     return () => {
       showSub.remove();
       hideSub.remove();
     };
   }, [animateKeyboardLift, searchOpen, updateKeyboardLift]);
-  const inactiveColor = forceDark || C.isDark ? "rgba(247,245,240,0.92)" : C.slateGray;
-  const activeNavColor = C.primary;
-  const normalizedSearch = navSearchText.trim().toLowerCase().replace(/%20/g, " ");
+  useEffect(() => {
+    if (!searchOpen || Platform.OS === "android") return undefined;
+    const timer = setInterval(() => {
+      const currentKeyboard = Keyboard.metrics?.();
+      const screenSize = Dimensions.get("screen");
+      const keyboardTop = Number(currentKeyboard?.screenY);
+      const unusableAndroidFrame = !Number.isFinite(keyboardTop) || keyboardTop >= screenSize.height - 80;
+      if (currentKeyboard?.height && !unusableAndroidFrame) {
+        keyboardVisibleRef.current = true;
+        updateKeyboardLift({ endCoordinates: currentKeyboard, duration: 120 });
+      }
+    }, 250);
+    return () => clearInterval(timer);
+  }, [animateKeyboardLift, searchOpen, updateKeyboardLift]);
+  const inactiveColor = forceDark ? "#AAA297" : C.slateGray;
+  const normalizedSearch = normalizeSearchText(navSearchText);
   const searchTerms = normalizedSearch.split(/\s+/).filter(Boolean);
   const closeSearch = (clearText = true) => {
     setSearchOpen(false);
@@ -3486,6 +4095,15 @@ function BottomNav({
     if (searchOpen) closeSearch();
     else setSearchOpen(true);
   };
+  const rememberSearch = useCallback(value => {
+    const label = String(value || "").replace(/\s+/g, " ").trim();
+    if (!label) return;
+    setRecentSearches(previous => {
+      const next = [label, ...previous.filter(item => item.toLowerCase() !== label.toLowerCase())].slice(0, 6);
+      AsyncStorage.setItem(SEARCH_HISTORY_STORAGE_KEY, JSON.stringify(next)).catch(() => {});
+      return next;
+    });
+  }, []);
   useEffect(() => {
     if (!searchOpen) return undefined;
     const subscription = BackHandler.addEventListener("hardwareBackPress", () => {
@@ -3494,6 +4112,7 @@ function BottomNav({
     });
     return () => subscription.remove();
   }, [searchOpen]);
+  if (rootTabSwipe?.hideEmbeddedNav && !persistent) return null;
   const tabs = [
     { key: "home", icon: "home", label: "Home", fn: onHome },
     { key: "courses", icon: "compass", label: "Courses", fn: onCourses },
@@ -3501,187 +4120,102 @@ function BottomNav({
     { key: "ai", icon: "sparkles", label: "Nex AI", fn: onAI },
     { key: "downloads", icon: "download", label: "Downloads", fn: onDownloads },
   ];
-  const defaultSearchReferences = [
-    {
-      key: "ai-influencer-course",
-      title: "AI Influencer Course",
-      subtitle: "Open the course and related lessons",
-      icon: "play-circle",
-      fn: onCourses,
-      keywords: "ai influencer course masterclass lessons lecture character face prompts",
-    },
-    {
-      key: "course-lessons",
-      title: "Course Lessons",
-      subtitle: "Browse all Skillomate course lessons",
-      icon: "albums",
-      fn: onCourses,
-      keywords: "course lessons lectures explore browse videos tools setup",
-    },
-    {
-      key: "home-progress",
-      title: "Continue Learning",
-      subtitle: "Return to your active course progress",
-      icon: "home",
-      fn: onHome,
-      keywords: "continue learning progress resume home ai influencer course",
-    },
-    {
-      key: "nex-ai",
-      title: "Nex AI",
-      subtitle: "Ask questions about your course",
-      icon: "sparkles",
-      fn: onAI,
-      keywords: "ai chat nex assistant doubt question prompt help",
-    },
-    {
-      key: "downloads",
-      title: "Downloads",
-      subtitle: "Find offline saved lessons",
-      icon: "download",
-      fn: onDownloads,
-      keywords: "download downloads offline saved videos lessons",
-    },
-  ];
+  const defaultSearchReferences = [];
   const searchReferences = (Array.isArray(searchReferencesOverride) ? searchReferencesOverride : defaultSearchReferences)
     .filter(item => typeof item.fn === "function");
   const searchResults = searchTerms.length
-    ? searchReferences.filter(item => {
-        const haystack = `${item.title} ${item.subtitle} ${item.keywords}`.toLowerCase();
-        return searchTerms.every(term => haystack.includes(term));
-      }).slice(0, 4)
+    ? searchReferences.map((item, index) => {
+        const title = normalizeSearchText(item.title);
+        const matched = matchesSearchQuery(item, searchTerms);
+        if (!matched) return null;
+        const firstTerm = searchTerms[0] || "";
+        const score = title === normalizedSearch
+          ? 0
+          : title.startsWith(normalizedSearch)
+            ? 1
+            : title.split(/\s+/).some(word => word.startsWith(firstTerm))
+              ? 2
+              : 3;
+        return { item, score, index };
+      }).filter(Boolean).sort((left, right) => left.score - right.score || left.index - right.index).slice(0, 5).map(result => result.item)
     : [];
   const openSearchResult = item => {
+    rememberSearch(navSearchText || item?.title);
     closeSearch();
     setNavSearchText("");
     item.fn?.();
   };
   const submitSearch = () => {
     if (searchResults[0]) openSearchResult(searchResults[0]);
+    else rememberSearch(navSearchText);
   };
-  const itemWidth = navContentWidth > 0 ? navContentWidth / tabs.length : 0;
-  const showCapsule = !searchOpen && ROOT_TAB_ORDER.includes(active);
-  const gestureRuntimeRef = useRef(null);
-  const activeSlot = mapPagerProgressToNavSlot(Math.max(0, ROOT_TAB_ORDER.indexOf(active)));
-  const commitNavSlot = (slot, dragged = false) => {
-    // Search is an action, not a root page. Dragging past it keeps the existing
-    // root-page mapping; tapping it opens the search field normally.
-    const destination = dragged
-      ? mapPagerProgressToNavSlot(Math.round(mapNavSlotToPagerProgress(slot)))
-      : slot;
-    if (destination === 2) {
-      lensMotion.reset(activeSlot);
-      toggleSearch();
-      return;
-    }
-    lensMotion.release(destination);
-    const allowed = tabs[destination]?.fn?.();
-    if (allowed === false) lensMotion.release(activeSlot);
-  };
-  gestureRuntimeRef.current = { itemWidth, activeSlot, searchOpen, commitNavSlot, compactLandscape, windowWidth, navContentWidth };
-  const navDragResponder = useMemo(() => {
-    const slotAt = event => {
-      const runtime = gestureRuntimeRef.current;
-      const rowX = navRowWindowXRef.current ?? (runtime.windowWidth - runtime.navContentWidth) / 2;
-      return (event.nativeEvent.pageX - rowX) / Math.max(1, runtime.itemWidth) - 0.5;
-    };
-    const cancel = () => {
-      touchValidRef.current = false;
-      navDragActiveRef.current = false;
-      lensMotion.release(gestureRuntimeRef.current.activeSlot);
-    };
-    return PanResponder.create({
-      onStartShouldSetPanResponderCapture: () => {
-        const runtime = gestureRuntimeRef.current;
-        return !runtime.searchOpen && runtime.itemWidth > 0;
-      },
-      onPanResponderGrant: event => {
-        touchValidRef.current = true;
-        navDragActiveRef.current = false;
-        const slot = Math.max(0, Math.min(4, Math.round(slotAt(event))));
-        lastDragSlotRef.current = slot;
-        lensMotion.press(slot);
-      },
-      onPanResponderMove: (event, gesture) => {
-        if (!touchValidRef.current) return;
-        if (Math.abs(gesture.dy) > 48) { cancel(); return; }
-        if (!navDragActiveRef.current && Math.abs(gesture.dx) < 3) return;
-        navDragActiveRef.current = true;
-        const slot = resistNavSlot(slotAt(event));
-        lastDragSlotRef.current = slot;
-        lensMotion.drag(slot, gesture.vx);
-      },
-      onPanResponderRelease: (_event, gesture) => {
-        if (!touchValidRef.current) return;
-        const runtime = gestureRuntimeRef.current;
-        const dragged = navDragActiveRef.current;
-        const slot = dragged
-          ? releaseNavSlot(lastDragSlotRef.current, gesture.vx, runtime.itemWidth)
-          : lastDragSlotRef.current;
-        touchValidRef.current = false;
-        navDragActiveRef.current = false;
-        runtime.commitNavSlot(slot, dragged);
-      },
-      onPanResponderTerminate: cancel,
-      onPanResponderTerminationRequest: () => true,
-    });
-  }, [lensMotion]);
-
-  if (rootTabSwipe?.hideEmbeddedNav && !persistent) return null;
+  const showSearchSuggestions = searchOpen && !normalizedSearch;
+  const searchSuggestionRows = normalizedSearch
+    ? searchResults.map(item => ({ type: "result", ...item }))
+    : (recentSearches.length ? recentSearches.map((query, index) => ({
+        type: "recent",
+        key: `recent-${index}-${query}`,
+        title: query,
+        subtitle: "Recent search",
+        icon: "time",
+        query,
+      })) : searchReferences.slice(0, 6).map(item => ({ type: "result", ...item })));
   return (
-    <>
-    {hasNativeLiquidTabs && (
-      <NativeBottomNav
-        style={{ position: "absolute", left: 0, right: 0, bottom: 0, height: (compactLandscape ? 66 : 82) + insets.bottom, zIndex: 50 }}
-        dark={forceDark || C.isDark}
-        barHidden={searchOpen}
-        selection={nativeSelection}
-        onTabPress={event => {
-          const slot = event.nativeEvent.index;
-          if (!Number.isInteger(slot) || slot < 0 || slot >= tabs.length) return;
-          const allowed = tabs[slot].fn?.();
-          const destination = slot === 2 || allowed === false ? activeSlot : slot;
-          setNativeSelection(previous => ({ index: destination, revision: previous.revision + 1 }));
-        }}
-      />
-    )}
     <Animated.View
-      ref={bottomNavRef}
+      pointerEvents="box-none"
       style={[
-        s.bottomNav,
-        {
-          bottom: compactLandscape ? Math.max(4, insets.bottom + 2) : Math.max(8, insets.bottom + 6),
-          transform: [{ translateY: keyboardLiftAnim }],
-        },
-        compactLandscape && s.bottomNavCompact,
-        forceDark && { backgroundColor: "rgba(35,35,37,0.97)", borderColor: "rgba(255,255,255,0.20)" },
-        hasNativeLiquidTabs && !searchOpen && { display: "none" },
+        s.bottomNavDock,
+        isTabletNav && s.bottomNavDockTablet,
+        active === "ai" && s.bottomNavDockCompact,
+        searchOpen && s.bottomNavDockSearchOpen,
+        searchOpen ? { transform: [{ translateY: 0 }] } : { transform: [{ translateY: keyboardLiftAnim }] },
       ]}
     >
+      <Animated.View
+        pointerEvents="none"
+        style={s.bottomNavScrim}
+      />
+      <Animated.View
+        ref={bottomNavRef}
+        style={[
+          s.bottomNav,
+          searchOpen && s.bottomNavSearchMode,
+          forceDark && { backgroundColor: "rgba(13,13,11,0.98)", borderTopColor: "#2E2C27" },
+          searchOpen && forceDark && { backgroundColor: "transparent", borderColor: "transparent" },
+          isTabletNav && { width: tabletNavWidth, alignSelf: "center", marginHorizontal: 0, paddingVertical: 9 },
+        ]}
+      >
       {searchOpen ? (
         <View style={s.bottomNavSearchBar}>
-          {normalizedSearch ? (
+          {(normalizedSearch || showSearchSuggestions) ? (
             <View style={s.bottomNavSearchResults}>
-              {searchResults.length ? searchResults.map(item => (
+              {searchSuggestionRows.length ? searchSuggestionRows.map(item => (
                 <TouchableOpacity
                   key={item.key}
                   style={s.bottomNavSearchResult}
-                  onPress={() => openSearchResult(item)}
+                  onPress={() => {
+                    if (item.type === "recent") {
+                      setNavSearchText(item.query);
+                      setTimeout(() => navSearchInputRef.current?.focus?.(), 40);
+                      return;
+                    }
+                    openSearchResult(item);
+                  }}
                   accessibilityRole="button"
-                  accessibilityLabel={`${item.title}. ${item.subtitle}`}
+                  accessibilityLabel={`Open course suggestion ${item.title}. ${item.subtitle}`}
                 >
                   <View style={s.bottomNavSearchResultIcon}>
-                    <Ionicons name={`${item.icon}-outline`} size={16} color={C.primary} />
+                    <Ionicons name={item.type === "recent" ? "time-outline" : `${item.icon}-outline`} size={18} color={C.primary} />
                   </View>
                   <View style={{ flex: 1, minWidth: 0 }}>
                     <Text style={s.bottomNavSearchResultTitle} numberOfLines={1}>{item.title}</Text>
-                    <Text style={s.bottomNavSearchResultSubtitle} numberOfLines={1}>{item.subtitle}</Text>
+                    {item.type !== "recent" && <Text style={s.bottomNavSearchResultSubtitle} numberOfLines={1}>{item.subtitle}</Text>}
                   </View>
-                  <Ionicons name="arrow-forward" size={16} color={inactiveColor} />
+                  <Ionicons name={item.type === "recent" ? "arrow-up-outline" : "arrow-forward"} size={18} color={inactiveColor} />
                 </TouchableOpacity>
               )) : (
                 <View style={s.bottomNavSearchEmpty}>
-                  <Text style={s.bottomNavSearchEmptyText}>No matching references</Text>
+                  <Text style={s.bottomNavSearchEmptyText}>No matching courses</Text>
                 </View>
               )}
             </View>
@@ -3702,7 +4236,7 @@ function BottomNav({
             placeholderTextColor={forceDark ? "#AAA297" : C.textMuted}
             style={s.bottomNavSearchInput}
             returnKeyType="search"
-            accessibilityLabel="Search this page"
+            accessibilityLabel="Search courses"
             onSubmitEditing={submitSearch}
           />
           <TouchableOpacity
@@ -3717,54 +4251,59 @@ function BottomNav({
             <Ionicons name={navSearchText ? "close-circle" : "close"} size={22} color={inactiveColor} />
           </TouchableOpacity>
         </View>
-      ) : (
-        <View
-          ref={navTabsRef}
-          style={[s.bottomNavTabsRow, compactLandscape && s.bottomNavTabsRowCompact]}
-          onLayout={event => {
-            setNavContentWidth(event.nativeEvent.layout.width);
-            requestAnimationFrame(() => {
-              navTabsRef.current?.measureInWindow?.(x => { navRowWindowXRef.current = x; });
-            });
+      ) : tabs.map(t => (
+        <BottomNavItem
+          key={t.key}
+          item={t}
+          isActive={active === t.key}
+          inactiveColor={inactiveColor}
+          forceDark={forceDark}
+          onBeforePress={(item) => {
+            if (item.key !== "search") closeSearch();
           }}
-          {...navDragResponder.panHandlers}
-        >
-          <LiquidTabCapsule
-            position={navPosition}
-            itemWidth={itemWidth}
-            navMagnify={navMagnify}
-            stretch={navStretch}
-            dark={forceDark || C.isDark}
-            hidden={!showCapsule}
-            compact={compactLandscape}
-          />
-          {tabs.map((t, index) => (
-            <Pressable
-              key={t.key}
-              onPress={() => commitNavSlot(index)}
-              style={[s.bottomTab, compactLandscape && s.bottomTabCompact]}
-              hitSlop={{ top: 5, bottom: 5, left: 2, right: 2 }}
-              accessibilityRole="tab"
-              accessibilityLabel={t.label}
-              accessibilityState={{ selected: active === t.key }}
-            >
-              <LensTabVisual
-                tab={t}
-                index={index}
-                position={navPosition}
-                expansion={navMagnify}
-                previewSlot={previewSlot}
-                activeColor={activeNavColor}
-                inactiveColor={inactiveColor}
-                compact={compactLandscape}
-              />
-            </Pressable>
-          ))}
-        </View>
-      )}
+        />
+      ))}
+      </Animated.View>
     </Animated.View>
-    </>
   );
+}
+
+function getCourseSearchText(course, lessonLimit = 24) {
+  const categoryName = getCourseCategoryName(course);
+  const lessonKeywords = Array.isArray(course?.videos)
+    ? course.videos.slice(0, lessonLimit).map(video => [
+        video?.title,
+        video?.description,
+        video?.notes,
+        video?.prompt,
+      ].filter(Boolean).join(" ")).filter(Boolean).join(" ")
+    : "";
+  return [
+    course?.title,
+    course?.slug,
+    course?.description,
+    course?.shortDescription,
+    course?.summary,
+    categoryName,
+    lessonKeywords,
+    "course lesson lectures videos learn ai",
+  ].filter(Boolean).join(" ");
+}
+
+function buildCourseSearchReferences(courses, handlers = {}) {
+  const safeCourses = (Array.isArray(courses) ? courses : []).filter(course => course && !course.isMock);
+  return safeCourses.map((course, index) => {
+    const lessonCount = Number(course.lessonCount ?? course.videoCount ?? course.videos?.length ?? 0);
+    const categoryName = getCourseCategoryName(course);
+    return {
+      key: `course-${course._id || index}`,
+      title: course.title || `Course ${index + 1}`,
+      subtitle: `${lessonCount || "Open"} ${lessonCount === 1 ? "lesson" : "lessons"}${categoryName ? ` · ${categoryName}` : ""}`,
+      icon: "play-circle",
+      fn: () => handlers.onOpenCourse?.(course),
+      keywords: getCourseSearchText(course),
+    };
+  }).filter(item => typeof item.fn === "function");
 }
 
 const ROOT_TAB_ORDER = ["home", "courses", "ai", "downloads"];
@@ -3776,391 +4315,36 @@ const ROOT_TAB_LABELS = {
   profile: "Profile",
 };
 
-function PersistentAppHeader({ user, onOpenProfile }) {
-  const insets = useSafeAreaInsets();
-  const { height } = useWindowDimensions();
-  const safeTop = Platform.OS === "ios"
-    ? Math.max(Math.max(0, Number(insets.top) || 0), height >= 700 ? 50 : 0)
-    : Math.max(0, Number(insets.top) || 0);
-  return (
-    <View style={[s.persistentAppHeader, { paddingTop: safeTop }]}>
-      <View style={s.persistentAppHeaderInner}>
-        <SkillomateLogo size="sm" mode={C.isDark ? "dark" : undefined} />
-        {user && onOpenProfile ? (
-          <Pressable
-            onPress={onOpenProfile}
-            style={s.persistentHeaderProfile}
-            accessibilityRole="button"
-            accessibilityLabel="Open profile"
-            hitSlop={8}
-          >
-            <AvatarImage avatarId={user.avatar || "a1"} size={38} style={{ borderRadius: 19 }} />
-          </Pressable>
-        ) : null}
-      </View>
-    </View>
-  );
-}
+const AppSearchReferencesContext = React.createContext([]);
 
-function StaticRootTabs({ activeTab, onNavigate, renderTab, headerUser, onOpenProfile, hideBottomNav = false }) {
-  const swipeBoundary = useMemo(() => ({ hideEmbeddedNav: false, suppressMainHeader: true }), []);
+function StaticRootTabs({ activeTab, onNavigate, renderTab, searchReferences = null }) {
+  const [searchOverlayActive, setSearchOverlayActive] = useState(false);
+  const swipeBoundary = useMemo(() => ({
+    hideEmbeddedNav: true,
+    setSearchActive: setSearchOverlayActive,
+  }), []);
+  const stationaryNavActions = useMemo(() => ({
+    home: () => onNavigate?.("home"),
+    courses: () => onNavigate?.("courses"),
+    downloads: () => onNavigate?.("downloads"),
+    ai: () => onNavigate?.("ai"),
+    profile: () => onNavigate?.("profile"),
+  }), [onNavigate]);
 
   return (
     <RootTabSwipeContext.Provider value={swipeBoundary}>
       <View style={s.swipePagerViewport}>
         <View style={s.staticRootTabPage}>
-          {renderTab(activeTab, { isActive: true, suppressHeader: false })}
+          {renderTab(activeTab, { isActive: true })}
         </View>
-      </View>
-    </RootTabSwipeContext.Provider>
-  );
-}
-
-function StableSwipeableRootTabsPager({ activeTab, onNavigate, renderTab, headerUser, onOpenProfile, hideBottomNav = false }) {
-  const { width } = useWindowDimensions();
-  const activeIndex = Math.max(0, ROOT_TAB_ORDER.indexOf(activeTab));
-  const navigateRef = useRef(onNavigate);
-  const childSwipeActiveRef = useRef(false);
-  const transitionRunningRef = useRef(false);
-  const dragX = useRef(new Animated.Value(0)).current;
-  const [previewTab, setPreviewTab] = useState(null);
-
-  useEffect(() => {
-    navigateRef.current = onNavigate;
-  }, [onNavigate]);
-
-  const swipeBoundary = useMemo(() => ({
-    begin: () => { childSwipeActiveRef.current = true; },
-    end: () => { childSwipeActiveRef.current = false; },
-    hideEmbeddedNav: true,
-    suppressMainHeader: true,
-  }), []);
-
-  useEffect(() => {
-    transitionRunningRef.current = false;
-    dragX.stopAnimation();
-    dragX.setValue(0);
-    setPreviewTab(null);
-  }, [activeTab, dragX]);
-
-  const tabAtDrag = useCallback(dx => {
-    const direction = dx < 0 ? 1 : -1;
-    return ROOT_TAB_ORDER[activeIndex + direction] || null;
-  }, [activeIndex]);
-
-  const settleBack = useCallback(() => {
-    Animated.spring(dragX, {
-      toValue: 0,
-      damping: 25,
-      stiffness: 280,
-      mass: 0.72,
-      useNativeDriver: true,
-    }).start(() => {
-      transitionRunningRef.current = false;
-      setPreviewTab(null);
-    });
-  }, [dragX]);
-
-  const rootSwipeResponder = useMemo(() => PanResponder.create({
-    onMoveShouldSetPanResponderCapture: (_event, gesture) => {
-      if (childSwipeActiveRef.current || transitionRunningRef.current) return false;
-      const horizontal = Math.abs(gesture.dx) > 12 && Math.abs(gesture.dx) > Math.abs(gesture.dy) * 1.25;
-      return horizontal && Boolean(tabAtDrag(gesture.dx));
-    },
-    onPanResponderGrant: (_event, gesture) => {
-      transitionRunningRef.current = true;
-      dragX.stopAnimation();
-      setPreviewTab(tabAtDrag(gesture.dx));
-    },
-    onPanResponderMove: (_event, gesture) => {
-      const targetTab = tabAtDrag(gesture.dx);
-      if (!targetTab) {
-        dragX.setValue(gesture.dx * 0.18);
-        return;
-      }
-      setPreviewTab(current => current === targetTab ? current : targetTab);
-      dragX.setValue(Math.max(-width, Math.min(width, gesture.dx)));
-    },
-    onPanResponderRelease: (_event, gesture) => {
-      const targetTab = tabAtDrag(gesture.dx);
-      const shouldCommit = Boolean(targetTab) && (
-        Math.abs(gesture.dx) >= width * 0.22 || Math.abs(gesture.vx) >= 0.72
-      );
-      if (!shouldCommit) {
-        settleBack();
-        return;
-      }
-      const destination = gesture.dx < 0 ? -width : width;
-      Animated.timing(dragX, {
-        toValue: destination,
-        duration: 210,
-        easing: Easing.out(Easing.cubic),
-        useNativeDriver: true,
-      }).start(({ finished }) => {
-        if (!finished) {
-          settleBack();
-          return;
-        }
-        dragX.setValue(0);
-        transitionRunningRef.current = false;
-        setPreviewTab(null);
-        Keyboard.dismiss();
-        navigateRef.current?.(targetTab);
-        AccessibilityInfo.announceForAccessibility(`${ROOT_TAB_LABELS[targetTab]} tab`);
-      });
-    },
-    onPanResponderTerminate: settleBack,
-    onPanResponderTerminationRequest: () => false,
-  }), [dragX, settleBack, tabAtDrag, width]);
-
-  const navActions = useMemo(() => ({
-    home: () => navigateRef.current?.("home"),
-    courses: () => navigateRef.current?.("courses"),
-    ai: () => navigateRef.current?.("ai"),
-    downloads: () => navigateRef.current?.("downloads"),
-    profile: () => navigateRef.current?.("profile"),
-  }), []);
-
-  return (
-    <RootTabSwipeContext.Provider value={swipeBoundary}>
-      <View style={s.swipePagerViewport}>
-        <View style={s.staticRootTabPage} {...rootSwipeResponder.panHandlers}>
-          {previewTab ? (
-            <View
-              style={s.staticRootTabUnderlay}
-              pointerEvents="none"
-              accessibilityElementsHidden
-              importantForAccessibility="no-hide-descendants"
-            >
-              {renderTab(previewTab, { isActive: false, suppressHeader: false })}
-            </View>
-          ) : null}
-          <Animated.View style={[s.staticRootTabForeground, { transform: [{ translateX: dragX }] }]}>
-            {renderTab(activeTab, { isActive: true, suppressHeader: false })}
-          </Animated.View>
-        </View>
-        {!hideBottomNav && <BottomNav
-          persistent
-          active={activeTab}
-          onHome={navActions.home}
-          onCourses={navActions.courses}
-          onDownloads={navActions.downloads}
-          onAI={navActions.ai}
-          onProfile={navActions.profile}
-        />}
-      </View>
-    </RootTabSwipeContext.Provider>
-  );
-}
-
-function SwipeableRootTabs(props) {
-  return ROOT_TAB_SWIPE_ENABLED ? <StableSwipeableRootTabsPager {...props} /> : <StaticRootTabs {...props} />;
-}
-
-function SwipeableRootTabsPager({ activeTab, onNavigate, renderTab, headerUser, onOpenProfile, hideBottomNav = false }) {
-  const { width } = useWindowDimensions();
-  const activeIndex = ROOT_TAB_ORDER.indexOf(activeTab);
-  const reduceMotion = useReducedMotion();
-  const pagerRef = useRef(null);
-  const navigateRef = useRef(onNavigate);
-  const selectedNativeIndexRef = useRef(Math.max(0, activeIndex));
-  const gestureOriginRef = useRef(Math.max(0, activeIndex));
-  const pagerStateRef = useRef("idle");
-  const commandEpochRef = useRef(0);
-  const pendingCommandRef = useRef(null);
-  const idleRepairFrameRef = useRef(null);
-  const horizontalChildActiveRef = useRef(false);
-  const tabProgress = useSharedValue(Math.max(0, activeIndex));
-  const gestureOrigin = useSharedValue(Math.max(0, activeIndex));
-  const pendingDestination = useSharedValue(-1);
-  const dragScale = useSharedValue(1);
-
-  useEffect(() => {
-    navigateRef.current = onNavigate;
-  }, [onNavigate]);
-
-  useEffect(() => () => {
-    commandEpochRef.current += 1;
-    if (idleRepairFrameRef.current != null) cancelAnimationFrame(idleRepairFrameRef.current);
-    cancelUiAnimation(tabProgress);
-    cancelUiAnimation(dragScale);
-  }, [dragScale, tabProgress]);
-
-  const swipeBoundary = useMemo(() => ({
-    begin: () => {
-      horizontalChildActiveRef.current = true;
-      pagerRef.current?.setScrollEnabled(false);
-    },
-    end: () => {
-      horizontalChildActiveRef.current = false;
-      pagerRef.current?.setScrollEnabled(true);
-    },
-    hideEmbeddedNav: true,
-    suppressMainHeader: true,
-  }), []);
-
-  const pageScrollHandler = useNativePagerScrollHandler({
-    onPageScroll: event => {
-      "worklet";
-      const position = Number(event.position ?? event.nativeEvent?.position);
-      const offset = Number(event.offset ?? event.nativeEvent?.offset);
-      const origin = gestureOrigin.value;
-      const destination = pendingDestination.value;
-      if (!isPagerProgressSampleValid({ position, offset, origin, destination })) return;
-      tabProgress.value = clampRootTabProgress(position + offset);
-    },
-  }, []);
-
-  const commandToIndex = useCallback(targetIndex => {
-    const targetTab = ROOT_TAB_ORDER[targetIndex];
-    if (!targetTab || targetIndex === selectedNativeIndexRef.current) return;
-    const canNavigate = navigateRef.current?.(targetTab, { validateOnly: true });
-    if (canNavigate === false) {
-      navigateRef.current?.(targetTab);
-      return;
-    }
-    const epoch = ++commandEpochRef.current;
-    const origin = selectedNativeIndexRef.current;
-    pendingCommandRef.current = { target: targetIndex, origin, epoch };
-    gestureOriginRef.current = origin;
-    gestureOrigin.value = origin;
-    pendingDestination.value = targetIndex;
-    cancelUiAnimation(tabProgress);
-    const distance = Math.abs(targetIndex - origin);
-    if (distance > 1 || reduceMotion) {
-      tabProgress.value = reduceMotion
-        ? targetIndex
-        : withUiTiming(targetIndex, { duration: Platform.OS === "ios" ? 210 : 180 });
-      pagerRef.current?.setPageWithoutAnimation(targetIndex);
-    } else {
-      pagerRef.current?.setPage(targetIndex);
-    }
-    requestAnimationFrame(() => Keyboard.dismiss());
-  }, [gestureOrigin, pendingDestination, reduceMotion, tabProgress]);
-
-  const stationaryNavActions = useMemo(() => ({
-    home: () => commandToIndex(0),
-    courses: () => commandToIndex(1),
-    ai: () => commandToIndex(2),
-    downloads: () => commandToIndex(3),
-    profile: () => navigateRef.current?.("profile"),
-  }), [commandToIndex]);
-
-  useEffect(() => {
-    if (activeIndex < 0 || activeIndex === selectedNativeIndexRef.current || pendingCommandRef.current) return;
-    commandToIndex(activeIndex);
-  }, [activeIndex, commandToIndex]);
-
-  const handlePageScrollStateChanged = useCallback(event => {
-    const nextState = event.nativeEvent?.pageScrollState || "idle";
-    pagerStateRef.current = nextState;
-    if (nextState === "dragging") {
-      ++commandEpochRef.current;
-      pendingCommandRef.current = null;
-      pendingDestination.value = -1;
-      gestureOriginRef.current = selectedNativeIndexRef.current;
-      gestureOrigin.value = selectedNativeIndexRef.current;
-      cancelUiAnimation(dragScale);
-      dragScale.value = reduceMotion
-        ? 1
-        : withUiSpring(1.18, { damping: 24, stiffness: 250, mass: 0.7, overshootClamping: true });
-      return;
-    }
-    if (nextState !== "idle") return;
-    cancelUiAnimation(dragScale);
-    dragScale.value = reduceMotion
-      ? 1
-      : withUiSpring(1, { damping: 25, stiffness: 250, mass: 0.7, overshootClamping: true });
-    const pending = pendingCommandRef.current;
-    const finalIndex = pending?.target ?? selectedNativeIndexRef.current;
-    cancelUiAnimation(tabProgress);
-    tabProgress.value = reduceMotion
-      ? finalIndex
-      : withUiTiming(finalIndex, { duration: 90 });
-    if (selectedNativeIndexRef.current !== finalIndex) {
-      if (idleRepairFrameRef.current != null) cancelAnimationFrame(idleRepairFrameRef.current);
-      const epoch = pending?.epoch ?? commandEpochRef.current;
-      idleRepairFrameRef.current = requestAnimationFrame(() => {
-        if (epoch !== commandEpochRef.current) return;
-        pagerRef.current?.setPageWithoutAnimation(finalIndex);
-      });
-    }
-  }, [dragScale, gestureOrigin, pendingDestination, reduceMotion, tabProgress]);
-
-  const handlePageSelected = useCallback(event => {
-    const selectedIndex = Number(event.nativeEvent?.position);
-    if (!Number.isInteger(selectedIndex) || selectedIndex < 0 || selectedIndex >= ROOT_TAB_ORDER.length) return;
-    const pending = pendingCommandRef.current;
-    const origin = gestureOriginRef.current;
-    if (!isPagerSelectionValid({ selectedIndex, origin, pendingTarget: pending?.target ?? null })) {
-      const repairIndex = pending?.target ?? selectedNativeIndexRef.current;
-      requestAnimationFrame(() => pagerRef.current?.setPageWithoutAnimation(repairIndex));
-      return;
-    }
-
-    const targetTab = ROOT_TAB_ORDER[selectedIndex];
-    const canNavigate = navigateRef.current?.(targetTab, { validateOnly: true });
-    if (canNavigate === false) {
-      navigateRef.current?.(targetTab);
-      const returnIndex = origin;
-      const epoch = ++commandEpochRef.current;
-      pendingCommandRef.current = { target: returnIndex, origin: selectedIndex, epoch };
-      pendingDestination.value = returnIndex;
-      requestAnimationFrame(() => pagerRef.current?.setPage(returnIndex));
-      return;
-    }
-
-    selectedNativeIndexRef.current = selectedIndex;
-    gestureOriginRef.current = selectedIndex;
-    gestureOrigin.value = selectedIndex;
-    pendingDestination.value = -1;
-    pendingCommandRef.current = null;
-    cancelUiAnimation(dragScale);
-    dragScale.value = reduceMotion
-      ? 1
-      : withUiSpring(1, { damping: 25, stiffness: 250, mass: 0.7, overshootClamping: true });
-    cancelUiAnimation(tabProgress);
-    tabProgress.value = selectedIndex;
-    navigateRef.current?.(targetTab, { nativeConfirmed: true });
-    AccessibilityInfo.announceForAccessibility(`${ROOT_TAB_LABELS[targetTab]} tab`);
-  }, [dragScale, gestureOrigin, pendingDestination, reduceMotion, tabProgress]);
-
-  return (
-    <RootTabSwipeContext.Provider value={swipeBoundary}>
-      <View style={s.swipePagerViewport}>
-        <PersistentAppHeader user={headerUser} onOpenProfile={onOpenProfile} />
-        <AnimatedPagerView
-          ref={pagerRef}
-          style={s.nativeRootPager}
-          initialPage={Math.max(0, activeIndex)}
-          orientation="horizontal"
-          layoutDirection="ltr"
-          keyboardDismissMode="on-drag"
-          pageMargin={ROOT_TAB_PAGE_GAP}
-          overdrag
-          overScrollMode="never"
-          offscreenPageLimit={1}
-          scrollEnabled
-          onPageScroll={pageScrollHandler}
-          onPageSelected={handlePageSelected}
-          onPageScrollStateChanged={handlePageScrollStateChanged}
-        >
-          {ROOT_TAB_ORDER.map(tab => {
-            const isInteractive = tab === activeTab;
-            return (
-              <View
-                key={tab}
-                accessibilityElementsHidden={!isInteractive || undefined}
-                importantForAccessibility={!isInteractive ? "no-hide-descendants" : "auto"}
-                style={[s.swipePagerPage, { width }]}
-                collapsable={false}
-              >
-                {renderTab(tab, { isActive: tab === activeTab, suppressHeader: true })}
-              </View>
-            );
-          })}
-        </AnimatedPagerView>
-        {!hideBottomNav && <BottomNav
+        {searchOverlayActive && (
+          <View
+            style={s.rootSearchInteractionShield}
+            pointerEvents="auto"
+            accessible={false}
+          />
+        )}
+        <BottomNav
           persistent
           active={activeTab}
           onHome={stationaryNavActions.home}
@@ -4168,24 +4352,320 @@ function SwipeableRootTabsPager({ activeTab, onNavigate, renderTab, headerUser, 
           onDownloads={stationaryNavActions.downloads}
           onAI={stationaryNavActions.ai}
           onProfile={stationaryNavActions.profile}
-          progress={tabProgress}
-          dragScale={dragScale}
-        />}
+          searchReferences={searchReferences}
+        />
+      </View>
+    </RootTabSwipeContext.Provider>
+  );
+}
+
+function SwipeableRootTabs(props) {
+  return ROOT_TAB_SWIPE_ENABLED ? <SwipeableRootTabsPager {...props} /> : <StaticRootTabs {...props} />;
+}
+
+function SwipeableRootTabsPager({ activeTab, onNavigate, renderTab, searchReferences = null }) {
+  const { width, height } = useWindowDimensions();
+  const pageGap = ROOT_TAB_PAGE_GAP;
+  const pageStride = width + pageGap;
+  const activeIndex = ROOT_TAB_ORDER.indexOf(activeTab);
+  const activeTabForMount = activeIndex >= 0 ? activeTab : ROOT_TAB_ORDER[0];
+  const trackX = useRef(new Animated.Value(-Math.max(activeIndex, 0) * pageStride)).current;
+  const pageChrome = useRef(new Animated.Value(0)).current;
+  const navigateRef = useRef(onNavigate);
+  const transitionInProgressRef = useRef(false);
+  const horizontalChildActiveRef = useRef(false);
+  const pendingIndexRef = useRef(null);
+  const [searchOverlayActive, setSearchOverlayActive] = useState(false);
+  const [mountedTabs, setMountedTabs] = useState(() => new Set([activeTabForMount]));
+
+  const ensureTabMounted = useCallback((tab) => {
+    if (!ROOT_TAB_ORDER.includes(tab)) return;
+    setMountedTabs(previousTabs => {
+      if (previousTabs.has(tab)) return previousTabs;
+      const nextTabs = new Set(previousTabs);
+      nextTabs.add(tab);
+      return nextTabs;
+    });
+  }, []);
+
+  useEffect(() => {
+    navigateRef.current = onNavigate;
+  }, [onNavigate]);
+
+  useEffect(() => {
+    ensureTabMounted(activeTabForMount);
+  }, [activeTabForMount, ensureTabMounted]);
+
+  React.useLayoutEffect(() => {
+    if (activeIndex < 0) return;
+    if (pendingIndexRef.current === activeIndex) return;
+    trackX.stopAnimation();
+    trackX.setValue(-activeIndex * pageStride);
+    pageChrome.stopAnimation();
+    pageChrome.setValue(0);
+    pendingIndexRef.current = null;
+    transitionInProgressRef.current = false;
+    horizontalChildActiveRef.current = false;
+  }, [activeIndex, pageChrome, pageStride, trackX]);
+
+  const swipeBoundary = useMemo(() => ({
+    begin: () => { horizontalChildActiveRef.current = true; },
+    end: () => { horizontalChildActiveRef.current = false; },
+    setSearchActive: setSearchOverlayActive,
+    hideEmbeddedNav: true,
+  }), []);
+
+  const stationaryNavActions = useMemo(() => ({
+    home: () => navigateRef.current?.("home"),
+    courses: () => navigateRef.current?.("courses"),
+    downloads: () => navigateRef.current?.("downloads"),
+    ai: () => navigateRef.current?.("ai"),
+    profile: () => navigateRef.current?.("profile"),
+  }), []);
+
+  const settleChrome = useCallback(() => (
+    ROOT_TAB_CHROME_ENABLED
+      ? Animated.timing(pageChrome, {
+          toValue: 0,
+          duration: 180,
+          easing: Easing.out(Easing.cubic),
+          useNativeDriver: false,
+        })
+      : Animated.delay(0)
+  ), [pageChrome]);
+
+  const returnToActive = useCallback(() => {
+    if (activeIndex < 0) return;
+    transitionInProgressRef.current = true;
+    Animated.parallel([
+      Animated.spring(trackX, {
+        toValue: -activeIndex * pageStride,
+        ...ROOT_TAB_SWIPE_SPRING,
+        restDisplacementThreshold: 0.5,
+        restSpeedThreshold: 0.5,
+        useNativeDriver: true,
+      }),
+      settleChrome(),
+    ]).start(() => {
+      transitionInProgressRef.current = false;
+      pendingIndexRef.current = null;
+    });
+  }, [activeIndex, pageStride, settleChrome, trackX]);
+
+  const navigateByDirection = useCallback((direction) => {
+    if (transitionInProgressRef.current || activeIndex < 0) return;
+    const targetIndex = activeIndex + direction;
+    const targetTab = ROOT_TAB_ORDER[targetIndex];
+    if (!targetTab) return;
+
+    transitionInProgressRef.current = true;
+    const canNavigate = navigateRef.current?.(targetTab, { validateOnly: true });
+    if (canNavigate === false) {
+      navigateRef.current?.(targetTab);
+      returnToActive();
+      return;
+    }
+
+    pendingIndexRef.current = targetIndex;
+    ensureTabMounted(targetTab);
+    const didNavigate = navigateRef.current?.(targetTab);
+    if (didNavigate === false) {
+      pendingIndexRef.current = null;
+      returnToActive();
+      return;
+    }
+
+    Animated.parallel([
+      Animated.spring(trackX, {
+        toValue: -targetIndex * pageStride,
+        ...ROOT_TAB_SWIPE_SPRING,
+        restDisplacementThreshold: 0.5,
+        restSpeedThreshold: 0.5,
+        useNativeDriver: true,
+      }),
+      settleChrome(),
+    ]).start(({ finished }) => {
+      if (!finished) {
+        returnToActive();
+        return;
+      }
+      trackX.setValue(-targetIndex * pageStride);
+      pageChrome.setValue(0);
+      pendingIndexRef.current = null;
+      transitionInProgressRef.current = false;
+      horizontalChildActiveRef.current = false;
+      AccessibilityInfo.announceForAccessibility(`${ROOT_TAB_LABELS[targetTab]} tab`);
+    });
+  }, [activeIndex, ensureTabMounted, pageChrome, pageStride, returnToActive, settleChrome, trackX]);
+
+  const shouldClaimRootSwipe = useCallback((gesture) => {
+    if (transitionInProgressRef.current || horizontalChildActiveRef.current) return false;
+    const horizontalDistance = Math.abs(gesture.dx);
+    const verticalDistance = Math.abs(gesture.dy);
+    const direction = gesture.dx < 0 ? 1 : -1;
+    const targetTab = ROOT_TAB_ORDER[activeIndex + direction];
+    return Boolean(targetTab)
+      && horizontalDistance > (Platform.OS === "android" ? 10 : 14)
+      && horizontalDistance > verticalDistance * (Platform.OS === "android" ? 1.55 : 1.35);
+  }, [activeIndex]);
+
+  const panResponder = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => false,
+    onMoveShouldSetPanResponder: (_, gesture) => shouldClaimRootSwipe(gesture),
+    onMoveShouldSetPanResponderCapture: (_, gesture) => shouldClaimRootSwipe(gesture),
+    onPanResponderGrant: () => {
+      trackX.stopAnimation();
+      if (ROOT_TAB_CHROME_ENABLED) {
+        pageChrome.stopAnimation();
+        pageChrome.setValue(1);
+      }
+    },
+    onPanResponderMove: (_, gesture) => {
+      const direction = gesture.dx < 0 ? 1 : -1;
+      const hasTarget = Boolean(ROOT_TAB_ORDER[activeIndex + direction]);
+      const clampedDistance = Math.max(-pageStride, Math.min(pageStride, gesture.dx));
+      const resistedDistance = hasTarget ? clampedDistance : clampedDistance * 0.24;
+      trackX.setValue((-activeIndex * pageStride) + resistedDistance);
+    },
+    onPanResponderRelease: (_, gesture) => {
+      const distanceThreshold = Math.min(
+        ROOT_TAB_SWIPE_MAX_DISTANCE,
+        Math.max(ROOT_TAB_SWIPE_MIN_DISTANCE, width * ROOT_TAB_SWIPE_THRESHOLD_RATIO),
+      );
+      const crossedDistance = Math.abs(gesture.dx) >= distanceThreshold;
+      const quickFlick = Math.abs(gesture.vx) >= ROOT_TAB_SWIPE_FLICK_VELOCITY && Math.abs(gesture.dx) >= ROOT_TAB_SWIPE_FLICK_DISTANCE;
+      const direction = gesture.dx < 0 ? 1 : -1;
+      const hasTarget = Boolean(ROOT_TAB_ORDER[activeIndex + direction]);
+      if (!hasTarget || (!crossedDistance && !quickFlick)) {
+        returnToActive();
+        return;
+      }
+      navigateByDirection(direction);
+    },
+    onPanResponderTerminate: returnToActive,
+    // Once the horizontal pager owns the swipe, keep it until release. Letting
+    // a nested scroll view take over mid-gesture made the page appear to split
+    // or lag behind the finger when the user reversed direction.
+    onPanResponderTerminationRequest: () => false,
+    onShouldBlockNativeResponder: () => false,
+  }), [activeIndex, navigateByDirection, pageChrome, pageStride, returnToActive, shouldClaimRootSwipe, trackX, width]);
+
+  const pageCornerRadius = ROOT_TAB_CHROME_ENABLED
+    ? pageChrome.interpolate({
+        inputRange: [0, 1],
+        outputRange: [0, 28],
+        extrapolate: "clamp",
+      })
+    : 0;
+  const pageScale = ROOT_TAB_CHROME_ENABLED
+    ? pageChrome.interpolate({
+        inputRange: [0, 1],
+        outputRange: [1, 0.985],
+        extrapolate: "clamp",
+      })
+    : 1;
+
+  return (
+    <RootTabSwipeContext.Provider value={swipeBoundary}>
+      <View style={s.swipePagerViewport}>
+        <Animated.View
+          style={[
+            s.swipePagerTrack,
+            {
+              width: ROOT_TAB_ORDER.length * pageStride,
+              height,
+              transform: [{ translateX: trackX }],
+            },
+          ]}
+        >
+          {ROOT_TAB_ORDER.map(tab => {
+            const tabIndex = ROOT_TAB_ORDER.indexOf(tab);
+            const isInteractive = tab === activeTab;
+            const shouldRenderTab = mountedTabs.has(tab) || isInteractive;
+            return (
+              <Animated.View
+                key={tab}
+                {...(isInteractive ? panResponder.panHandlers : {})}
+                pointerEvents={isInteractive ? "auto" : "none"}
+                accessibilityElementsHidden={!isInteractive || undefined}
+                importantForAccessibility={!isInteractive ? "no-hide-descendants" : "auto"}
+                style={[
+                  s.swipePagerPage,
+                  {
+                    width,
+                    height,
+                    marginRight: tabIndex === ROOT_TAB_ORDER.length - 1 ? 0 : pageGap,
+                    borderRadius: pageCornerRadius,
+                    transform: [{ scale: pageScale }],
+                  },
+                ]}
+                collapsable={false}
+                renderToHardwareTextureAndroid={Platform.OS === "android"}
+                needsOffscreenAlphaCompositing={Platform.OS === "android"}
+              >
+                {shouldRenderTab ? renderTab(tab, { isActive: isInteractive }) : null}
+              </Animated.View>
+            );
+          })}
+        </Animated.View>
+        {searchOverlayActive && (
+          <View
+            style={s.rootSearchInteractionShield}
+            pointerEvents="auto"
+            accessible={false}
+          />
+        )}
+        <BottomNav
+          persistent
+          active={activeTab}
+          onHome={stationaryNavActions.home}
+          onCourses={stationaryNavActions.courses}
+          onDownloads={stationaryNavActions.downloads}
+          onAI={stationaryNavActions.ai}
+          onProfile={stationaryNavActions.profile}
+          searchReferences={searchReferences}
+        />
       </View>
     </RootTabSwipeContext.Provider>
   );
 }
 
 // ── VideoItem ─────────────────────────────────────────────────────────────────
-function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdProp, isActive, height, onComplete, onProgress, onEnded, onSettingsOpenChange, onExitFullscreen, onPlayerChromeHiddenChange, onPlayerChromeReveal, onHoldSpeedChange, playerChromeHiddenOverride = false, initialTime = 0, localPath, suspendSurface = false }) {
+function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdProp, isActive, height, onComplete, onProgress, onEnded, onSettingsOpenChange, onPlayerChromeHiddenChange, onPlayerChromeReveal, onHoldSpeedChange, playerChromeHiddenOverride = false, initialTime = 0, localPath, suspendSurface = false, children }) {
   const [cloudLease, setCloudLease] = useState(null);
   const [cloudError, setCloudError] = useState('');
   const [cloudRetry, setCloudRetry] = useState(0);
   const cloudResume = useRef(0);
   const cloudLeaseRef = useRef(null);
   const sourceQueue = useRef(Promise.resolve());
+  const [offlinePlaybackUrl, setOfflinePlaybackUrl] = useState(() => localPath || "");
   useEffect(() => {
-    if (videoProp?.provider !== "aws_cloudfront" || !isActive) return;
+    let cancelled = false;
+    if (!localPath || Platform.OS !== "ios" || !/\.m3u8(?:[?#]|$)/i.test(localPath)) {
+      setOfflinePlaybackUrl(localPath || "");
+      return () => { cancelled = true; };
+    }
+    setOfflinePlaybackUrl("");
+    const offlineMediaServer = NativeModules.OfflineMediaServer;
+    if (typeof offlineMediaServer?.start !== "function") {
+      console.warn("[offline-playback] local server module is unavailable");
+      setOfflinePlaybackUrl(localPath);
+      return () => { cancelled = true; };
+    }
+    Promise.resolve(offlineMediaServer.start(localPath))
+      .then(url => {
+        if (!cancelled) setOfflinePlaybackUrl(String(url || ""));
+      })
+      .catch(error => {
+        if (!cancelled) {
+          console.warn("[offline-playback] local server failed", error?.message || String(error));
+          setOfflinePlaybackUrl(localPath);
+        }
+      });
+    return () => { cancelled = true; };
+  }, [localPath]);
+  useEffect(() => {
+    if (videoProp?.provider !== "aws_cloudfront" || !isActive || localPath) return;
     let disposed = false;
     let retryTimer = null;
     let renewTimer = null;
@@ -4236,11 +4716,11 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
       clearTimeout(retryTimer);
       clearTimeout(renewTimer);
     };
-  }, [courseId,videoProp?._id,videoProp?.provider,isActive,user?._id,user?.sessionId,cloudRetry]);
-  const validCloudLease = cloudLeaseRef.current?.key === `${courseId}:${videoProp?._id}:${user?.sessionId}` ? cloudLease : null;
+  }, [courseId,videoProp?._id,videoProp?.provider,isActive,user?._id,user?.sessionId,cloudRetry,localPath]);
+  const validCloudLease = cloudLeaseRef.current?.key === getPlaybackLeaseKey(courseId, videoProp?._id, user?.sessionId) ? cloudLease : null;
   const video = {...(videoProp || (videoIdProp ? {youtubeId:videoIdProp}:{})), ...(validCloudLease || {})};
   const nativeVideoUrl = video.provider === "aws_cloudfront" && !validCloudLease && !localPath
-    ? "" : getNativeVideoUrl(video, localPath);
+    ? "" : getNativeVideoUrl(video, offlinePlaybackUrl);
   const hasNativeVideo = !!nativeVideoUrl;
   const isOffline = !!localPath;
   const bunnyGuid = getBunnyGuid(video);
@@ -4256,13 +4736,24 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
   const preferEmbedPlayer = Platform.OS === "android" && !isOffline && !hasNativeVideo && hasEmbeddableVideo && video.provider !== "aws_cloudfront";
   const requestedInitialTime = normalizeResumeTime(initialTime, getVideoKnownDuration(video));
   const [nativePlaybackFailed, setNativePlaybackFailed] = useState(false);
-  const shouldMountMediaSurface = Boolean(isActive && !suspendSurface);
-  const isNativeVideo = shouldMountMediaSurface && hasNativeVideo && !preferEmbedPlayer && !(nativePlaybackFailed && canFallbackToEmbed);
+  const isNativeVideo = hasNativeVideo && !preferEmbedPlayer && !(nativePlaybackFailed && canFallbackToEmbed);
   const isBunny = !isNativeVideo && !!(bunnyGuid || video.videoUrl || video.embedUrl);
   const webViewRef = useRef(null);
   const seekBarWidth = useRef(0);
   const tapInfoRef = useRef({ count: 0, side: null, timer: null });
-  const holdSpeedRef = useRef({ timer: null, active: false, previousRate: 1, side: null, suppressNextPress: false });
+  const centerTapRef = useRef({ startX: 0, startY: 0, startAt: 0, moved: false });
+  const holdSpeedRef = useRef({
+    timer: null,
+    rateTimer: null,
+    active: false,
+    previousRate: 1,
+    side: null,
+    startX: 0,
+    startY: 0,
+    moved: false,
+    cancelled: false,
+    suppressNextPress: false,
+  });
   const completionSentRef = useRef(false);
   const progressSentAtRef = useRef(0);
   const lastProgressFlushRef = useRef({ time: -1, duration: 0, at: 0 });
@@ -4284,6 +4775,8 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
   const onHoldSpeedChangeRef = useRef(onHoldSpeedChange);
   const qualityPreferenceRef = useRef(AUTO_QUALITY_LABEL);
   const playbackRateSyncTimerRef = useRef(null);
+  const previousAudibleVolumeRef = useRef(1);
+  const playerControlActiveRef = useRef(false);
   const sendCmdRef = useRef(() => {});
   const shouldBePlayingRef = useRef(isActive);
   const wasSurfaceSuspendedRef = useRef(suspendSurface);
@@ -4293,6 +4786,7 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
   const [isPlaying, setIsPlaying] = useState(true);
   const [isBuffering, setIsBuffering] = useState(isActive);
   const [isMuted, setIsMuted] = useState(false);
+  const [volume, setVolume] = useState(1);
   const [currentTime, setCurrentTime] = useState(0);
   const [duration, setDuration] = useState(0);
   const [isEnded, setIsEnded] = useState(false);
@@ -4301,6 +4795,7 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
   const [qualities, setQualities] = useState([]);
   const [nativeVideoTracks, setNativeVideoTracks] = useState([]);
   const [hlsVariantTracks, setHlsVariantTracks] = useState([]);
+  const [offlinePlaybackError, setOfflinePlaybackError] = useState("");
   const [currentQuality, setCurrentQuality] = useState("Auto");
   const [showSettings, setShowSettings] = useState(false);
   const [loopLesson, setLoopLesson] = useState(false);
@@ -4311,17 +4806,8 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
   const [playerChromeVisible, setPlayerChromeVisible] = useState(true);
   const [renderPlayerChrome, setRenderPlayerChrome] = useState(true);
   const [hasPlaybackStarted, setHasPlaybackStarted] = useState(false);
-  const [showBufferingIndicator, setShowBufferingIndicator] = useState(false);
-  const firstFrameCoverOpacityRef = useRef(new Animated.Value(1));
-  const [renderFirstFrameCover, setRenderFirstFrameCover] = useState(true);
-  useEffect(() => {
-    if (!isActive || !isBuffering || isEnded || suspendSurface) {
-      setShowBufferingIndicator(false);
-      return undefined;
-    }
-    const timer = setTimeout(() => setShowBufferingIndicator(true), hasPlaybackStarted ? 320 : 180);
-    return () => clearTimeout(timer);
-  }, [hasPlaybackStarted, isActive, isBuffering, isEnded, suspendSurface]);
+  const [playerControlActive, setPlayerControlActive] = useState(false);
+  const [, setVolumeDrawerOpen] = useState(false);
   useEffect(() => {
     latestProgressValueRef.current = { currentTime, duration };
   }, [currentTime, duration]);
@@ -4329,34 +4815,12 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
     onSettingsOpenChange?.(Boolean(isActive && showSettings));
     return () => onSettingsOpenChange?.(false);
   }, [isActive, onSettingsOpenChange, showSettings]);
+  useEffect(() => {
+    if (!isActive) setShowSettings(false);
+  }, [isActive]);
   const chromeSessionKey = video?._id || video?.id || videoProp?._id || videoProp?.id || video?.bunnyGuid || video?.bunnyVideoId || video?.youtubeId || videoIdProp || "video";
-  const firstFrameCoverOpacity = firstFrameCoverOpacityRef.current;
-  const firstFramePosterUrl = getLessonThumbnailUrl(video, course);
-  const revealFirstFrame = useCallback(() => {
-    if (!isActive || suspendSurface) return;
-    firstFrameCoverOpacity.stopAnimation();
-    Animated.timing(firstFrameCoverOpacity, {
-      toValue: 0,
-      duration: 280,
-      easing: Easing.out(Easing.cubic),
-      useNativeDriver: true,
-      isInteraction: false,
-    }).start(({ finished }) => {
-      if (finished) setRenderFirstFrameCover(false);
-    });
-  }, [firstFrameCoverOpacity, isActive, suspendSurface]);
-  useEffect(() => {
-    firstFrameCoverOpacity.stopAnimation();
-    firstFrameCoverOpacity.setValue(1);
-    setRenderFirstFrameCover(true);
-  }, [chromeSessionKey, firstFrameCoverOpacity]);
-  useEffect(() => {
-    if (!hasPlaybackStarted || !isActive || suspendSurface) return undefined;
-    const timer = setTimeout(revealFirstFrame, 80);
-    return () => clearTimeout(timer);
-  }, [hasPlaybackStarted, isActive, revealFirstFrame, suspendSurface]);
   const playbackHasVisibleProgress = hasPlaybackStarted || currentTime > 0.05;
-  const canAutoHideChrome = Boolean(isActive && !suspendSurface && !showSettings && !isEnded && isPlaying && playbackHasVisibleProgress);
+  const canAutoHideChrome = Boolean(isActive && !suspendSurface && !showSettings && !playerControlActive && !isEnded && isPlaying && playbackHasVisibleProgress);
   const localPlayerChromeHidden = canAutoHideChrome && !playerChromeVisible;
   const playerChromeHidden = canAutoHideChrome && (playerChromeHiddenOverride || localPlayerChromeHidden);
   const showPlayerChrome = !playerChromeHidden;
@@ -4397,7 +4861,20 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
   useEffect(() => {
     setHasPlaybackStarted(false);
     setPlayerChromeVisible(true);
+    setOfflinePlaybackError("");
   }, [chromeSessionKey]);
+  useEffect(() => {
+    if (!isActive || !isOffline || !localPath || !/\.m3u8(?:[?#]|$)/i.test(localPath)) return undefined;
+    let cancelled = false;
+    validateHlsDownloadBundle(FileSystem, localPath)
+      .then(() => {
+        if (!cancelled) setOfflinePlaybackError("");
+      })
+      .catch(() => {
+        if (!cancelled) setOfflinePlaybackError("This offline video is incomplete. Remove it from Downloads and download it again.");
+      });
+    return () => { cancelled = true; };
+  }, [isActive, isOffline, localPath]);
   useEffect(() => {
     if (!isActive) {
       setHasPlaybackStarted(false);
@@ -4437,16 +4914,15 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
     }).start();
   }, [playerChromeHidden, playerChromeOpacity]);
   const nativeVideoSource = useMemo(() => (
-    shouldMountMediaSurface ? videoSourceFromUri(nativeVideoUrl) : null
-  ), [nativeVideoUrl, shouldMountMediaSurface]);
+    videoSourceFromUri(nativeVideoUrl)
+  ), [nativeVideoUrl]);
   const nativePlayer = useVideoPlayer(null, player => {
     player.loop = false;
     player.preservesPitch = true;
     player.timeUpdateEventInterval = VIDEO_TIME_UPDATE_INTERVAL;
-    player.bufferOptions = NATIVE_VIDEO_BUFFER_OPTIONS;
   });
   const playbackStateRef = useRef(null);
-  playbackStateRef.current = { isActive, isPlaying, isBuffering, isMuted, playbackRate, isEnded };
+  playbackStateRef.current = { isActive, isPlaying, isBuffering, isMuted, playbackRate, volume, isEnded };
   const runNativePlayer = useCallback((operation) => {
     try {
       return operation(nativePlayer);
@@ -4458,6 +4934,9 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
   const playNativePlayer = useCallback(() => runNativePlayer(player => player.play()), [runNativePlayer]);
   const setNativeTime = useCallback((time) => runNativePlayer(player => { player.currentTime = time; }), [runNativePlayer]);
   const setNativeMuted = useCallback((muted) => runNativePlayer(player => { player.muted = muted; }), [runNativePlayer]);
+  const setNativeVolume = useCallback((nextVolume) => runNativePlayer(player => {
+    if ("volume" in player) player.volume = Math.max(0, Math.min(1, Number(nextVolume) || 0));
+  }), [runNativePlayer]);
   const setNativeRate = useCallback((rate) => runNativePlayer(player => { player.playbackRate = rate || 1; }), [runNativePlayer]);
   const clearAutoPlayTimers = useCallback(() => {
     autoPlayTimersRef.current.forEach(timer => clearTimeout(timer));
@@ -4568,7 +5047,8 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
         await runNativePlayer(player => player.replaceAsync(null));
         await runNativePlayer(player => player.replaceAsync(source));
         runNativePlayer(player => {
-          player.muted = playbackStateRef.current?.isMuted;
+          player.muted = playbackStateRef.current?.isMuted || playbackStateRef.current?.volume <= 0.01;
+          if ("volume" in player) player.volume = playbackStateRef.current?.volume ?? 1;
           player.playbackRate = playbackStateRef.current?.playbackRate || 1;
           player.loop = false;
           player.preservesPitch = true;
@@ -4595,12 +5075,12 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
       clearTimeout(nativeStartupRetryTimerRef.current);
       nativeStartupRetryTimerRef.current = null;
     }
-    if (!nativeVideoSource) {
+    if (!nativeVideoSource || !isActive || suspendSurface) {
       pauseNativePlayer();
       sourceQueue.current = sourceQueue.current.catch(() => {}).then(() => {
         if (!cancelled) return runNativePlayer(player => player.replaceAsync(null));
       }).catch(() => { /* Player may have been released while leaving the screen. */ });
-      return () => { cancelled = true; };
+      return () => { cancelled = true; pauseNativePlayer(); };
     }
     sourceQueue.current = sourceQueue.current.catch(() => {}).then(async () => {
       if (cancelled) return;
@@ -4610,7 +5090,8 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
         if (cancelled) return;
         const latest = playbackStateRef.current;
         runNativePlayer(player => {
-          player.muted = latest.isMuted;
+          player.muted = latest.isMuted || latest.volume <= 0.01;
+          if ("volume" in player) player.volume = latest.volume ?? 1;
           player.playbackRate = latest.playbackRate || 1;
           player.loop = false;
           player.preservesPitch = true;
@@ -4645,7 +5126,7 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
       }
       pauseNativePlayer();
     };
-  }, [nativeVideoSource, requestedInitialTime, canFallbackToEmbed, pauseNativePlayer, playNativePlayer, runNativePlayer, scheduleNativeStartupRecovery, setNativeTime]);
+  }, [nativeVideoSource, requestedInitialTime, canFallbackToEmbed, isActive, pauseNativePlayer, playNativePlayer, runNativePlayer, scheduleNativeStartupRecovery, setNativeTime, suspendSurface]);
 
   useEffect(() => {
     shouldBePlayingRef.current = isActive;
@@ -4655,30 +5136,29 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
 
   useEffect(() => {
     const masterUrl = sourceUri(nativeVideoSource);
-    if (!isActive || !isNativeVideo || !/\.m3u8(?:[?#]|$)/i.test(masterUrl)) {
+    if (!isNativeVideo || !/\.m3u8(?:[?#]|$)/i.test(masterUrl)) {
       setHlsVariantTracks([]);
       return;
     }
     let cancelled = false;
-    const timer = setTimeout(() => {
-      fetch(masterUrl)
-        .then(response => response.ok ? response.text() : "")
-        .then(text => {
-          if (cancelled) return;
-          setHlsVariantTracks(parseHlsVariantTracks(text, masterUrl));
-        })
-        .catch(() => {
-          if (!cancelled) setHlsVariantTracks([]);
-        });
-    }, 1200);
-    return () => { cancelled = true; clearTimeout(timer); };
-  }, [isActive, isNativeVideo, nativeVideoSource]);
+    fetch(masterUrl)
+      .then(response => response.ok ? response.text() : "")
+      .then(text => {
+        if (cancelled) return;
+        setHlsVariantTracks(parseHlsVariantTracks(text, masterUrl));
+      })
+      .catch(() => {
+        if (!cancelled) setHlsVariantTracks([]);
+      });
+    return () => { cancelled = true; };
+  }, [isNativeVideo, nativeVideoSource]);
 
   useEffect(() => {
-    setNativeMuted(isMuted);
+    setNativeMuted(isMuted || volume <= 0.01);
+    setNativeVolume(volume);
     setNativeRate(playbackRate);
     runNativePlayer(player => { player.loop = false; });
-  }, [isMuted, playbackRate, loopLesson, runNativePlayer, setNativeMuted, setNativeRate]);
+  }, [isMuted, volume, playbackRate, loopLesson, runNativePlayer, setNativeMuted, setNativeRate, setNativeVolume]);
 
   useEffect(() => {
     if (isActive && isNativeVideo && isPlaying) playNativePlayer();
@@ -4700,9 +5180,12 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
       setCurrentTime(nextTime);
       setNativeTime(nextTime);
     }
-    if (isActive) {
+    if (isActive && shouldBePlayingRef.current) {
       setIsPlaying(true);
       playNativePlayer();
+    } else {
+      setIsPlaying(false);
+      pauseNativePlayer();
     }
   });
 
@@ -4754,6 +5237,10 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
   useEventListener(nativePlayer, "playToEnd", () => {
     if (!isNativeVideo) return;
     const dur = finiteSeconds(nativePlayer.duration, duration);
+    if (!didReachPlayableEnd(currentTime, dur)) {
+      recoverFromPrematureEndSignal();
+      return;
+    }
     if (dur > 0) setCurrentTime(dur);
     if (loopLesson) {
       flushProgress(dur, dur, true);
@@ -4776,19 +5263,31 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
     onEnded?.();
   });
 
-  useEventListener(nativePlayer, "statusChange", ({ status }) => {
+  useEventListener(nativePlayer, "statusChange", ({ status, error }) => {
+    if (__DEV__ && isOffline) {
+      console.warn("[offline-playback]", {
+        status,
+        message: error?.message || "",
+        sourceType: /\.m3u8(?:[?#]|$)/i.test(localPath || "") ? "hls" : "file",
+      });
+    }
     if (status === "loading" && isNativeVideo && isActive && shouldBePlayingRef.current) {
       setIsBuffering(true);
       return;
     }
     if (status === "readyToPlay" && isNativeVideo && isActive) {
       setIsEnded(false);
-      setIsPlaying(true);
+      const shouldResume = shouldBePlayingRef.current;
+      setIsPlaying(shouldResume);
       setIsBuffering(false);
-      playNativePlayer();
+      if (shouldResume) playNativePlayer();
+      else pauseNativePlayer();
       return;
     }
-    if (status === "error") setIsBuffering(false);
+    if (status === "error") {
+      setIsBuffering(false);
+      if (isOffline) setOfflinePlaybackError("This offline video could not be played. Remove it from Downloads and download it again.");
+    }
     if (status === "error" && isNativeVideo && canFallbackToEmbed) {
       setIsBuffering(false);
       setNativePlaybackFailed(true);
@@ -4820,6 +5319,7 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
       else if (func === "setPlaybackRate") setNativeRate(args[0] || 1);
       else if (func === "mute") setNativeMuted(true);
       else if (func === "unMute") setNativeMuted(false);
+      else if (func === "setVolume") setNativeVolume((Number(args[0]) || 0) / 100);
       return;
     }
     if (isBunny) {
@@ -4828,6 +5328,8 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
         ? `bunnySpeed(${args[0]})`
         : func === "setQuality"
           ? `bunnyQuality(${JSON.stringify(args[0] || "auto")})`
+        : func === "setVolume"
+          ? `bunnyVolume(${Math.max(0, Math.min(100, Number(args[0]) || 0))})`
         : func === "seekAndPlay"
           ? `bunnySeekAndPlay(${args[0]})`
           : func === "seekTo"
@@ -4909,8 +5411,9 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
   }, [isActive, queueAutoPlay, setNativeTime, suspendSurface]);
 
   useEffect(() => {
+    sendCmd("setVolume", [Math.round(volume * 100)]);
     sendCmd(isMuted ? "mute" : "unMute");
-  }, [isMuted, isNativeVideo, isBunny, surfaceRevision]);
+  }, [isMuted, volume, isNativeVideo, isBunny, surfaceRevision]);
 
   useEffect(() => {
     if (isNativeVideo) return;
@@ -4936,6 +5439,7 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
     if (nativeStartupRetryTimerRef.current) clearTimeout(nativeStartupRetryTimerRef.current);
     if (playbackRateSyncTimerRef.current) clearTimeout(playbackRateSyncTimerRef.current);
     if (chromeAutoHideTimerRef.current) clearTimeout(chromeAutoHideTimerRef.current);
+    playerControlActiveRef.current = false;
     onHoldSpeedChangeRef.current?.(false);
     clearAutoPlayTimers();
   }, [clearAutoPlayTimers]);
@@ -4948,16 +5452,34 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
     }
     playerChromeShownAtRef.current = Date.now();
     setPlayerChromeVisible(true);
-    if (!canAutoHideChrome) return;
+    if (!canAutoHideChrome || playerControlActiveRef.current) return;
     chromeAutoHideTimerRef.current = setTimeout(() => {
       chromeAutoHideTimerRef.current = null;
       setPlayerChromeVisible(false);
     }, PLAYER_CHROME_AUTO_HIDE_MS);
   }
 
+  function beginPlayerControlInteraction() {
+    playerControlActiveRef.current = true;
+    onPlayerChromeReveal?.();
+    if (chromeAutoHideTimerRef.current) {
+      clearTimeout(chromeAutoHideTimerRef.current);
+      chromeAutoHideTimerRef.current = null;
+    }
+    playerChromeShownAtRef.current = Date.now();
+    setPlayerChromeVisible(true);
+    setPlayerControlActive(true);
+  }
+
+  function endPlayerControlInteraction() {
+    playerControlActiveRef.current = false;
+    playerChromeShownAtRef.current = Date.now();
+    setPlayerControlActive(false);
+  }
+
   function hidePlayerChromeAfterVisibleDelay() {
     const latest = playbackStateRef.current;
-    if (!playerChromeVisible || !latest?.isActive || !latest?.isPlaying || latest?.isEnded || showSettings || suspendSurface) return;
+    if (!playerChromeVisible || !latest?.isActive || !latest?.isPlaying || latest?.isEnded || showSettings || suspendSurface || playerControlActive || playerControlActiveRef.current) return;
     if (Date.now() - playerChromeShownAtRef.current >= PLAYER_CHROME_AUTO_HIDE_MS) {
       if (chromeAutoHideTimerRef.current) {
         clearTimeout(chromeAutoHideTimerRef.current);
@@ -4983,6 +5505,37 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
   function markCompleteOnce() {
     if (completionSentRef.current) return;
     completionSentRef.current = true; onComplete?.();
+  }
+
+  function didReachPlayableEnd(nextTime = currentTime, nextDuration = duration) {
+    const dur = finiteSeconds(nextDuration, duration);
+    if (dur <= 0) return false;
+    const latest = latestProgressValueRef.current || {};
+    const reportedTime = clampSeconds(finiteSeconds(nextTime, latest.currentTime ?? currentTime), dur);
+    const latestTime = clampSeconds(finiteSeconds(latest.currentTime, currentTime), dur);
+    const trackedTime = clampSeconds(finiteSeconds(lastProgressRef.current?.time, latestTime), dur);
+    const furthestTime = Math.max(reportedTime, latestTime, trackedTime);
+    const playedEnoughToTrustEnd = Boolean(hasPlaybackStarted || latestTime > 0.75 || trackedTime > 0.75);
+    return playedEnoughToTrustEnd && furthestTime >= Math.max(0, dur - 1.25);
+  }
+
+  function recoverFromPrematureEndSignal() {
+    setIsEnded(false);
+    if (!isActive || !shouldBePlayingRef.current) {
+      setIsPlaying(false);
+      setIsBuffering(false);
+      return;
+    }
+    setIsPlaying(true);
+    setIsBuffering(true);
+    clearAutoPlayTimers();
+    [120, 700, 1500].forEach(delay => {
+      const timer = setTimeout(() => {
+        if (!playbackStateRef.current?.isActive || !shouldBePlayingRef.current || playbackStateRef.current?.isEnded) return;
+        sendCmdRef.current("playVideo");
+      }, delay);
+      autoPlayTimersRef.current.push(timer);
+    });
   }
 
   function handleNativeProgress(nextTime, nextDuration, nextPlaying) {
@@ -5029,7 +5582,8 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
       setIsBuffering(false);
     }
     else if (shouldKeepTryingPlayback) setIsBuffering(true);
-    if (dur > 0 && ct >= dur - 0.25 && !nextPlaying) {
+    const reachedEndWhilePlaybackIntended = shouldBePlayingRef.current && didReachPlayableEnd(ct, dur) && !nextPlaying;
+    if (reachedEndWhilePlaybackIntended) {
       if (loopLesson) {
         flushProgress(ct, dur, true);
         seekGuardRef.current = { until: Date.now() + 1000, target: 0 };
@@ -5070,6 +5624,10 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
       }
       if (d.type === "stateChange") {
         if (d.playerState === 0) {
+          if (!didReachPlayableEnd(currentTime, duration)) {
+            recoverFromPrematureEndSignal();
+            return;
+          }
           if (loopLesson) {
             flushProgress(duration || currentTime, duration, true);
             shouldBePlayingRef.current = true;
@@ -5145,6 +5703,10 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
         if (nextDuration > 0) setDuration(nextDuration);
         hidePlayerChromeAfterVisibleDelay();
         if (d.playerState === 0) {
+          if (!didReachPlayableEnd(nextTime, nextDuration)) {
+            recoverFromPrematureEndSignal();
+            return;
+          }
           if (loopLesson) {
             flushProgress(nextDuration || nextTime, nextDuration, true);
             shouldBePlayingRef.current = true;
@@ -5188,6 +5750,7 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
     revealPlayerChrome();
     const shouldPause = shouldBePlayingRef.current && (isPlaying || isBuffering);
     shouldBePlayingRef.current = !shouldPause;
+    setIsEnded(false);
     setIsBuffering(false);
     clearAutoPlayTimers();
     if (shouldPause) {
@@ -5196,7 +5759,25 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
     sendCmd(shouldPause ? "pauseVideo" : "playVideo");
     setIsPlaying(!shouldPause);
   }
-  function toggleMute() { sendCmd(isMuted ? "unMute" : "mute"); setIsMuted(m => !m); }
+  function setPlayerVolume(nextVolume) {
+    const normalizedVolume = Math.max(0, Math.min(1, Number(nextVolume) || 0));
+    const shouldMute = normalizedVolume <= 0.01;
+    if (!shouldMute) previousAudibleVolumeRef.current = normalizedVolume;
+    setVolume(normalizedVolume);
+    setIsMuted(shouldMute);
+    sendCmd("setVolume", [Math.round(normalizedVolume * 100)]);
+    sendCmd(shouldMute ? "mute" : "unMute");
+  }
+  function toggleMute() {
+    revealPlayerChrome();
+    const shouldUnmute = isMuted || volume <= 0.01;
+    if (shouldUnmute) {
+      setPlayerVolume(previousAudibleVolumeRef.current || 1);
+    } else {
+      previousAudibleVolumeRef.current = volume || previousAudibleVolumeRef.current || 1;
+      setPlayerVolume(0);
+    }
+  }
   function syncPlaybackRate(rate = playbackStateRef.current?.playbackRate || 1) {
     const requestedRate = holdSpeedRef.current.active ? HOLD_SPEED_RATE : rate;
     const nextRate = Number.isFinite(Number(requestedRate)) && Number(requestedRate) > 0 ? Number(requestedRate) : 1;
@@ -5241,13 +5822,14 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
   }
   function activateHoldSpeed(side) {
     const hold = holdSpeedRef.current;
-    if (hold.active) return;
+    if (hold.active || hold.cancelled || hold.moved) return;
     const latest = playbackStateRef.current;
     if (!latest?.isActive || latest?.isEnded) return;
     hold.active = true;
     hold.side = side;
     hold.previousRate = latest.playbackRate || hold.previousRate || playbackRate || 1;
     setHoldSpeedSide(side);
+    onHoldSpeedChangeRef.current?.(true);
     syncPlaybackRate(HOLD_SPEED_RATE);
     if (hold.rateTimer) clearInterval(hold.rateTimer);
     hold.rateTimer = setInterval(() => {
@@ -5255,17 +5837,43 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
       sendCmdRef.current("setPlaybackRate", [HOLD_SPEED_RATE]);
     }, HOLD_SPEED_SYNC_MS);
   }
-  function beginHoldSpeed(side) {
+  function getHoldTouchPoint(event) {
+    const native = event?.nativeEvent || {};
+    return {
+      x: Number(native.pageX ?? native.locationX ?? 0),
+      y: Number(native.pageY ?? native.locationY ?? 0),
+    };
+  }
+  function beginHoldSpeed(side, event) {
     if (showSettings || isEnded || !showLiveSurface) return;
     const hold = holdSpeedRef.current;
     if (hold.timer) clearTimeout(hold.timer);
     if (hold.rateTimer) clearInterval(hold.rateTimer);
-    onHoldSpeedChangeRef.current?.(true);
+    const point = getHoldTouchPoint(event);
     hold.active = false;
     hold.side = side;
+    hold.startX = point.x;
+    hold.startY = point.y;
+    hold.moved = false;
+    hold.cancelled = false;
     hold.suppressNextPress = false;
     hold.previousRate = playbackStateRef.current?.playbackRate || playbackRate || 1;
     hold.timer = setTimeout(() => activateHoldSpeed(side), HOLD_SPEED_DELAY_MS);
+  }
+  function cancelPendingHoldSpeed(event) {
+    const hold = holdSpeedRef.current;
+    if (!hold.timer && !hold.active) return;
+    const point = getHoldTouchPoint(event);
+    const dx = Math.abs(point.x - hold.startX);
+    const dy = Math.abs(point.y - hold.startY);
+    if (Math.max(dx, dy) < HOLD_SPEED_CANCEL_MOVE) return;
+    hold.moved = true;
+    if (hold.active) return;
+    hold.cancelled = true;
+    if (hold.timer) clearTimeout(hold.timer);
+    hold.timer = null;
+    hold.side = null;
+    setHoldSpeedSide(null);
   }
   function endHoldSpeed() {
     const hold = holdSpeedRef.current;
@@ -5277,6 +5885,9 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
     hold.rateTimer = null;
     hold.active = false;
     hold.side = null;
+    hold.startX = 0;
+    hold.startY = 0;
+    hold.moved = false;
     hold.previousRate = 1;
     hold.suppressNextPress = shouldRestore;
     setHoldSpeedSide(null);
@@ -5288,8 +5899,10 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
   }
   function finishSidePress(side) {
     const wasHoldActive = holdSpeedRef.current.active;
+    const wasCancelled = holdSpeedRef.current.cancelled || holdSpeedRef.current.moved;
     endHoldSpeed();
-    if (wasHoldActive) return;
+    holdSpeedRef.current.cancelled = false;
+    if (wasHoldActive || wasCancelled) return;
     handleSideTap(side);
   }
   function selectNativeQuality(q) {
@@ -5318,7 +5931,8 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
           pauseNativePlayer();
           await runNativePlayer(player => player.replaceAsync(nextSource));
           runNativePlayer(player => {
-            player.muted = playbackStateRef.current?.isMuted;
+            player.muted = playbackStateRef.current?.isMuted || playbackStateRef.current?.volume <= 0.01;
+            if ("volume" in player) player.volume = playbackStateRef.current?.volume ?? 1;
             player.playbackRate = playbackStateRef.current?.playbackRate || 1;
             player.loop = false;
             player.preservesPitch = true;
@@ -5380,7 +5994,8 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
         pauseNativePlayer();
         await runNativePlayer(player => player.replaceAsync(nextSource));
         runNativePlayer(player => {
-          player.muted = playbackStateRef.current?.isMuted;
+          player.muted = playbackStateRef.current?.isMuted || playbackStateRef.current?.volume <= 0.01;
+          if ("volume" in player) player.volume = playbackStateRef.current?.volume ?? 1;
           player.playbackRate = playbackStateRef.current?.playbackRate || 1;
           player.loop = false;
           player.preservesPitch = true;
@@ -5479,6 +6094,16 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
     setCurrentTime(t);
   }
 
+  function seekToPosition(t) {
+    const shouldResume = Boolean(isActive && shouldBePlayingRef.current);
+    shouldBePlayingRef.current = shouldResume;
+    clearAutoPlayTimers();
+    setIsPlaying(shouldResume);
+    setIsBuffering(false);
+    sendCmd(shouldResume ? "seekAndPlay" : "seekTo", [t, true]);
+    if (!shouldResume) sendCmd("pauseVideo");
+  }
+
   function handleSeekCommit() {
     if (!isDraggingRef.current) return;
     isDraggingRef.current = false;
@@ -5487,15 +6112,7 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
     seekGuardRef.current = { until: Date.now() + 3000, target: t };
     setCurrentTime(t);
     if (duration <= 0 || t < duration - 0.5) setIsEnded(false);
-    if (isActive) {
-      shouldBePlayingRef.current = true;
-      setIsPlaying(true);
-      setIsBuffering(false);
-      clearAutoPlayTimers();
-      sendCmd("seekAndPlay", [t, true]);
-    } else {
-      sendCmd("seekTo", [t, true]);
-    }
+    seekToPosition(t);
   }
 
   function restart() {
@@ -5510,15 +6127,7 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
     seekGuardRef.current = { until: Date.now() + 3000, target: t };
     if (duration <= 0 || t < duration - 0.5) setIsEnded(false);
     setCurrentTime(t);
-    if (isActive) {
-      shouldBePlayingRef.current = true;
-      setIsPlaying(true);
-      setIsBuffering(false);
-      clearAutoPlayTimers();
-      sendCmd("seekAndPlay", [t, true]);
-    } else {
-      sendCmd("seekTo", [t, true]);
-    }
+    seekToPosition(t);
     setSeekAnim(secs > 0 ? "right" : "left");
     setTimeout(() => setSeekAnim(null), 600);
   }
@@ -5541,20 +6150,55 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
 
   function handleCenterTap() {
     if (showSettings) { setShowSettings(false); return; }
-    if (playerChromeHidden) {
-      revealPlayerChrome();
+    if (showPlayerChrome && canAutoHideChrome) {
+      if (chromeAutoHideTimerRef.current) {
+        clearTimeout(chromeAutoHideTimerRef.current);
+        chromeAutoHideTimerRef.current = null;
+      }
+      setPlayerChromeVisible(false);
       return;
     }
     togglePlay();
   }
 
-  function handleExitFullscreen() {
-    setShowSettings(false);
-    if (isActive) onExitFullscreen?.();
+  function beginCenterTap(event) {
+    if (showSettings || isEnded || !showLiveSurface) return;
+    const point = getHoldTouchPoint(event);
+    centerTapRef.current = {
+      startX: point.x,
+      startY: point.y,
+      startAt: Date.now(),
+      moved: false,
+    };
+  }
+
+  function cancelCenterTapIfMoved(event) {
+    const tap = centerTapRef.current;
+    if (!tap.startAt) return;
+    const point = getHoldTouchPoint(event);
+    const dx = Math.abs(point.x - tap.startX);
+    const dy = Math.abs(point.y - tap.startY);
+    if (Math.max(dx, dy) >= CENTER_TAP_CANCEL_MOVE || dy > dx) {
+      tap.moved = true;
+    }
+  }
+
+  function finishCenterTap() {
+    const tap = centerTapRef.current;
+    const elapsed = Date.now() - (tap.startAt || 0);
+    const shouldToggle = Boolean(
+      tap.startAt &&
+      !tap.moved &&
+      elapsed >= CENTER_TAP_MIN_MS &&
+      elapsed <= CENTER_TAP_MAX_MS
+    );
+    centerTapRef.current = { startX: 0, startY: 0, startAt: 0, moved: false };
+    if (shouldToggle) handleCenterTap();
+    else if (!tap.moved && !showSettings && !isEnded && showLiveSurface) revealPlayerChrome();
   }
 
   if (video.provider === 'aws_cloudfront' && currentTime > 0) cloudResume.current = currentTime;
-  if (isActive && video.provider === 'aws_cloudfront' && (!validCloudLease || cloudError)) return (
+  if (isActive && video.provider === 'aws_cloudfront' && !localPath && (!validCloudLease || cloudError)) return (
     <View style={[s.player, { height, justifyContent: "center", alignItems: "center" }]}>
       {!cloudError && <ActivityIndicator size="large" color="#fff" />}
       <Text style={{ color: "#fff", padding: 20, textAlign: "center" }}>{cloudError || "Preparing secure playback..."}</Text>
@@ -5563,6 +6207,13 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
           <Text style={{ color: "#e0ac45" }}>Retry playback</Text>
         </TouchableOpacity>
       )}
+    </View>
+  );
+  if (isActive && isOffline && offlinePlaybackError) return (
+    <View style={[s.player, { height, justifyContent: "center", alignItems: "center", padding: 24 }]}>
+      <Ionicons name="alert-circle-outline" size={38} color={C.primary} />
+      <Text style={{ color: "#fff", paddingTop: 14, textAlign: "center", fontWeight: "800", fontSize: 16 }}>Offline video unavailable</Text>
+      <Text style={{ color: "rgba(255,255,255,0.78)", paddingTop: 8, textAlign: "center", lineHeight: 20 }}>{offlinePlaybackError}</Text>
     </View>
   );
   const progress = duration > 0 ? Math.max(0, Math.min(1, currentTime / duration)) : 0;
@@ -5575,17 +6226,20 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
       isNativeVideo ? availableNativeQualityOptions : availableEmbedQualityOptions
     ),
   ];
-  const showLiveSurface = shouldMountMediaSurface;
+  const showLiveSurface = isActive && !suspendSurface;
   const suspendedPosterUrl = !showLiveSurface ? getLessonThumbnailUrl(video, course) : "";
+  const playerPanelOpen = showSettings;
 
   return (
-    <View style={[s.player, { height }]}>
+    <View style={[s.player, { height }]}
+      accessibilityElementsHidden={!showLiveSurface}
+      importantForAccessibility={showLiveSurface ? "auto" : "no-hide-descendants"}>
       {!showLiveSurface ? (
         <View style={s.suspendedVideoSurface} pointerEvents="none">
           {suspendedPosterUrl ? (
             <Image source={{ uri: suspendedPosterUrl }} style={StyleSheet.absoluteFill} resizeMode="cover" blurRadius={Platform.OS === "android" ? 1 : 2} />
           ) : course ? (
-            <CourseThumbnailImage course={course} />
+            <CourseThumbnailImage course={course} preferVertical />
           ) : null}
           <View style={s.suspendedVideoScrim} />
         </View>
@@ -5599,7 +6253,6 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
           nativeControls={false}
           allowsPictureInPicture={false}
           playsInline
-          onFirstFrameRender={revealFirstFrame}
         />
       ) : (
         <WebView
@@ -5612,27 +6265,11 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
           onMessage={handleMsg}
           originWhitelist={["*"]} thirdPartyCookiesEnabled
           source={{ html, baseUrl: PLAYER_ORIGIN }}
+          androidLayerType="hardware"
           style={StyleSheet.absoluteFill}
         />
       )}
-      {showLiveSurface && renderFirstFrameCover ? (
-        <Animated.View
-          style={[s.playerFirstFrameCover, { opacity: firstFrameCoverOpacity }]}
-          pointerEvents="none"
-        >
-          {firstFramePosterUrl ? (
-            <Image source={{ uri: firstFramePosterUrl }} style={StyleSheet.absoluteFill} resizeMode="cover" />
-          ) : course ? (
-            <CourseThumbnailImage course={course} />
-          ) : null}
-          <View style={s.playerFirstFrameScrim} />
-          <View style={s.playerFirstFrameLoader}>
-            <ActivityIndicator size="small" color={C.primary} />
-            <Text style={s.playerFirstFrameText}>Opening lesson</Text>
-          </View>
-        </Animated.View>
-      ) : null}
-      {showLiveSurface && showBufferingIndicator && !isEnded ? (
+      {showLiveSurface && !playerPanelOpen && isBuffering && !isEnded ? (
         <View
           style={s.pauseOverlay}
           pointerEvents="none"
@@ -5642,8 +6279,12 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
         >
           <ActivityIndicator size="large" color="#fff" />
         </View>
-      ) : showLiveSurface && !isPlaying && !isEnded && renderPlayerChrome ? (
-        <Animated.View style={[s.pauseOverlay, playerChromeAnimatedStyle]} pointerEvents="none">
+      ) : showLiveSurface && !playerPanelOpen && !isPlaying && !isEnded && renderPlayerChrome ? (
+        <Animated.View
+          style={[s.pauseOverlay, playerChromeAnimatedStyle]}
+          pointerEvents="none"
+          renderToHardwareTextureAndroid={Platform.OS === "android"}
+        >
           <Ionicons name="play-circle" size={72} color="rgba(255,255,255,0.85)" />
         </Animated.View>
       ) : null}
@@ -5657,28 +6298,47 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
         <>
           <Pressable
             style={s.tapLeft}
+            pointerEvents={playerPanelOpen ? "none" : "auto"}
+            onStartShouldSetResponder={() => true}
+            onStartShouldSetResponderCapture={() => true}
+            onMoveShouldSetResponder={() => true}
+            onMoveShouldSetResponderCapture={() => true}
+            onResponderTerminationRequest={() => false}
             accessible
             accessibilityRole="button"
-            accessibilityLabel="Hold left side for 2x speed or double tap to rewind"
-            onPressIn={() => beginHoldSpeed("left")}
+            accessibilityLabel="Show controls, hold left side for 2x speed, or double tap to rewind"
+            onPressIn={event => beginHoldSpeed("left", event)}
+            onTouchMove={cancelPendingHoldSpeed}
             onPressOut={() => finishSidePress("left")}
           />
           <Pressable
             key={showPlayerChrome ? "center-tap-visible" : "center-tap-hidden"}
-            onPress={handleCenterTap}
             style={s.tapCenter}
+            pointerEvents={playerPanelOpen ? "none" : "auto"}
+            onStartShouldSetResponderCapture={() => false}
+            onMoveShouldSetResponder={() => false}
+            onPressIn={beginCenterTap}
+            onTouchMove={cancelCenterTapIfMoved}
+            onPressOut={finishCenterTap}
             accessible={showPlayerChrome}
             focusable={showPlayerChrome}
             importantForAccessibility={showPlayerChrome ? "auto" : "no-hide-descendants"}
             accessibilityRole={showPlayerChrome ? "button" : undefined}
-            accessibilityLabel={showPlayerChrome ? (isPlaying || isBuffering ? "Pause video" : "Play video") : ""}
+            accessibilityLabel={showPlayerChrome ? "Hide playback controls" : ""}
           />
           <Pressable
             style={s.tapRight}
+            pointerEvents={playerPanelOpen ? "none" : "auto"}
+            onStartShouldSetResponder={() => true}
+            onStartShouldSetResponderCapture={() => true}
+            onMoveShouldSetResponder={() => true}
+            onMoveShouldSetResponderCapture={() => true}
+            onResponderTerminationRequest={() => false}
             accessible
             accessibilityRole="button"
-            accessibilityLabel="Hold right side for 2x speed or double tap to fast forward"
-            onPressIn={() => beginHoldSpeed("right")}
+            accessibilityLabel="Show controls, hold right side for 2x speed, or double tap to fast forward"
+            onPressIn={event => beginHoldSpeed("right", event)}
+            onTouchMove={cancelPendingHoldSpeed}
             onPressOut={() => finishSidePress("right")}
           />
           {Boolean(holdSpeedSide) && (
@@ -5707,7 +6367,9 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
         <Animated.View
           style={[StyleSheet.absoluteFill, playerChromeAnimatedStyle]}
           pointerEvents={showPlayerChrome ? "box-none" : "none"}
+          accessibilityElementsHidden={!showPlayerChrome}
           importantForAccessibility={showPlayerChrome ? "auto" : "no-hide-descendants"}
+          renderToHardwareTextureAndroid={Platform.OS === "android"}
         >
           {isEnded ? (
             <TouchableOpacity onPress={restart} style={s.restartOverlay} accessibilityRole="button" accessibilityLabel="Replay lesson">
@@ -5797,23 +6459,30 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
           </ScrollView>
         </View>
       )}
-      {isOffline && (
-        <View style={s.offlineBadge} pointerEvents="none">
-          <Ionicons name="arrow-down-circle" size={11} color="#fff" />
-          <Text style={s.offlineBadgeText}>Offline</Text>
+      {!isEnded && (
+        <View style={s.volumeControl}>
+          <TouchableOpacity
+            onPress={toggleMute}
+            onPressIn={beginPlayerControlInteraction}
+            onPressOut={endPlayerControlInteraction}
+            style={s.volumeIconButton}
+            accessibilityRole="button"
+            accessibilityLabel={isMuted || volume <= 0.01 ? "Unmute video" : "Mute video"}
+            accessibilityState={{ checked: !(isMuted || volume <= 0.01) }}
+          >
+            <Ionicons
+              name={isMuted || volume <= 0.01 ? "volume-mute" : "volume-high"}
+              size={20}
+              color="#fff"
+            />
+          </TouchableOpacity>
         </View>
       )}
-        <TouchableOpacity
-          onPress={toggleMute}
-          style={s.muteButton}
-          accessibilityRole="button"
-          accessibilityLabel={isMuted ? "Unmute video" : "Mute video"}
-        >
-          <Ionicons name={isMuted ? "volume-mute" : "volume-high"} size={20} color="#fff" />
-        </TouchableOpacity>
       {!isEnded && !isBuffering && (
         <TouchableOpacity
           onPress={togglePlay}
+          onPressIn={beginPlayerControlInteraction}
+          onPressOut={endPlayerControlInteraction}
           style={s.playPauseButton}
           accessibilityRole="button"
           accessibilityLabel={isPlaying ? "Pause video" : "Play video"}
@@ -5828,20 +6497,14 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
           </View>
           <TouchableOpacity
             onPress={() => setShowSettings(value => !value)}
+            onPressIn={beginPlayerControlInteraction}
+            onPressOut={endPlayerControlInteraction}
             style={[s.playerSettingsButton, showSettings && s.playerSettingsButtonActive]}
             accessibilityRole="button"
             accessibilityLabel="Playback settings"
             accessibilityState={{ expanded: showSettings }}
           >
             <Ionicons name="settings-outline" size={22} color="#fff" />
-          </TouchableOpacity>
-          <TouchableOpacity
-            onPress={handleExitFullscreen}
-            style={s.playerExpandButton}
-            accessibilityRole="button"
-            accessibilityLabel="Exit full screen player"
-          >
-            <Ionicons name="contract-outline" size={22} color="#fff" />
           </TouchableOpacity>
           <View
             style={s.timeline}
@@ -5865,10 +6528,23 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
             onLayout={e => { seekBarWidth.current = e.nativeEvent.layout.width; }}
             onStartShouldSetResponder={() => true}
             onMoveShouldSetResponder={() => true}
-            onResponderGrant={e => handleSeekDrag(e.nativeEvent.locationX)}
-            onResponderMove={e => handleSeekDrag(e.nativeEvent.locationX)}
-            onResponderRelease={handleSeekCommit}
-            onResponderTerminate={handleSeekCommit}
+            onResponderTerminationRequest={() => false}
+            onResponderGrant={e => {
+              beginPlayerControlInteraction();
+              handleSeekDrag(e.nativeEvent.locationX);
+            }}
+            onResponderMove={e => {
+              revealPlayerChrome();
+              handleSeekDrag(e.nativeEvent.locationX);
+            }}
+            onResponderRelease={() => {
+              handleSeekCommit();
+              endPlayerControlInteraction();
+            }}
+            onResponderTerminate={() => {
+              handleSeekCommit();
+              endPlayerControlInteraction();
+            }}
           >
             <View style={s.timelineTrack} pointerEvents="none">
               <View style={[s.timelineFill, { width: `${progress * 100}%` }]} />
@@ -5879,18 +6555,39 @@ function VideoItem({ courseId, course, user, video: videoProp, videoId: videoIdP
       )}
         </Animated.View>
       )}
+      {children}
     </View>
   );
 }
 
 // ── ReelsScreen ───────────────────────────────────────────────────────────────
-function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onReportProblem, onGoToDownloads, onDownload, user, session, onVideoComplete, onVideoProgress, downloads, preloadedVideos }) {
+function ProgressSaveNotice({ count, retrying, onRetry }) {
+  if (!count) return null;
+  return (
+    <SafeAreaView edges={["top", "left", "right"]} style={{ backgroundColor: "#422d13" }}>
+      <View style={{ paddingHorizontal: 16, paddingVertical: 8, flexDirection: "row", alignItems: "center", gap: 12 }}>
+        <View style={{ flex: 1 }} accessibilityLiveRegion="polite">
+          <Text style={{ color: "#fff", fontWeight: "700", fontSize: 14 }}>Progress not saved{count > 1 ? ` for ${count} lessons` : ""}</Text>
+          <Text style={{ color: "#fff", fontSize: 12, marginTop: 3 }}>{PROGRESS_SAVE_ERROR}</Text>
+        </View>
+        <TouchableOpacity onPress={onRetry} disabled={retrying} accessibilityRole="button"
+          accessibilityLabel="Retry saving lesson progress" accessibilityState={{ disabled: retrying, busy: retrying }}
+          style={{ minHeight: 44, minWidth: 60, justifyContent: "center", alignItems: "center" }}>
+          {retrying ? <ActivityIndicator color="#fff" /> : <Text style={{ color: "#fff", fontWeight: "700" }}>Retry</Text>}
+        </TouchableOpacity>
+      </View>
+    </SafeAreaView>
+  );
+}
+
+function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onReportProblem, user, session, onVideoComplete, onVideoProgress, downloads, onDownloadVideo, preloadedVideos, onRequireSignIn, useAppBackTransition = false }) {
   const { width: viewportWidth } = useWindowDimensions();
   const [videos, setVideos] = useState(preloadedVideos || []);
   const [loading, setLoading] = useState(!preloadedVideos);
   const [error, setError] = useState(null);
   const [activeIndex, setActiveIndex] = useState(initialIndex ?? 0);
   const [listHeight, setListHeight] = useState(Dimensions.get("window").height);
+  const reelFrameHeight = Math.max(320, listHeight - IOS_REELS_SAFE_TOP - IOS_REELS_SAFE_BOTTOM);
   const [showDescription, setShowDescription] = useState(false);
   const [showNotes, setShowNotes] = useState(false);
   const [showLectures, setShowLectures] = useState(false);
@@ -5910,25 +6607,29 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
     return () => { courseAiMounted.current = false; };
   }, []);
   const courseAiScrollRef = useRef(null);
-  const vcRef = useRef({ itemVisiblePercentThreshold: 55, minimumViewTime: 60 });
+  const vcRef = useRef({ itemVisiblePercentThreshold: 70, minimumViewTime: 120 });
   const flatListRef = useRef(null);
 
   const activeVideo = videos[activeIndex];
   const courseAiKey = chatKey(user?._id, user?.sessionId, courseId, activeVideo?._id || activeVideo?.id || activeIndex);
   const courseAiEntry = readChat(courseAiKey, [
     { role: "assistant", content: AI_FEATURE_ENABLED
-      ? "Ask me to explain this video, summarize key points, or help with doubts from the lesson."
+      ? "Ask about this lesson, get a summary or practise with a quiz. You can ask in English, Hindi or Hinglish."
       : "AI is paused for now." },
     ...(DEV_UI_QA_ENABLED ? UI_QA_AI_MESSAGES : []),
   ]);
   const courseAiMessages = courseAiEntry.messages;
   const courseAiLoading = courseAiEntry.pending;
+  const retryCourseAiQuestion = courseAiMessages[courseAiMessages.length - 1]?.failed
+    ? [...courseAiMessages].reverse().find(message => message.role === "user")?.content
+    : null;
   function updateCourseAi(messages, pending = courseAiEntry.pending) {
     updateChat(courseAiKey, courseAiEntry, messages, pending);
     if (courseAiMounted.current) refreshCourseAi(value => value + 1);
   }
   const activeTitle = activeVideo?.title || "";
   const activeDescription = plainCourseDescription(getVideoDescription(activeVideo)) || "No description available.";
+  const activeDurationLabel = getVideoDurationLabel(activeVideo);
   const activeNotes = getVideoNotes(activeVideo);
   const activePrompts = getVideoPrompts(activeVideo);
   const activeResources = getVideoResources(activeVideo);
@@ -5936,13 +6637,10 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
   const activeLessonNumber = Math.min(videos.length, Math.max(1, activeIndex + 1));
   const activeLessonLabel = videos.length ? `Lecture ${activeLessonNumber}/${videos.length}` : "Lecture";
   const activeSummary = activeDescription === "No description available." ? "" : activeDescription;
-  const activeShareUrl = `${WEB_APP_BASE}/videos?courseId=${encodeURIComponent(courseId)}`;
-  const activeBunnyGuid = getBunnyGuid(activeVideo);
-  const activeDownload = activeBunnyGuid ? downloads?.[activeBunnyGuid] : null;
-  const activeDownloadStatus = activeDownload?.status || "";
-  const activeDownloadBusy = activeDownloadStatus === "downloading";
-  const activeDownloadDone = activeDownloadStatus === "done";
-  const activeDownloadLabel = activeDownloadBusy ? "Downloading" : activeDownloadDone ? "Saved" : "Download";
+  const activeShareUrl = buildSkillomateVideoUrl(WEB_APP_BASE, {
+    courseId,
+    videoId: activeVideo ? getVideoKey(activeVideo, activeIndex) : null,
+  });
   const lecturePageSize = 20;
   const lectureRanges = useMemo(() => {
     const rangeCount = Math.max(1, Math.ceil(videos.length / lecturePageSize));
@@ -5959,6 +6657,193 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
   const videoUiOverlayOpen = showCourseAi || showDescription || showNotes || showLectures;
   const reelScrollEnabled = videos.length > 1 && !playerHoldSpeedActive;
   const webPlayerChromeOpacity = webPlayerChromeOpacityRef.current;
+  const isIosEdgeBackGuide = Platform.OS === "ios" && !useAppBackTransition;
+  const playerEdgeBackProgress = useRef(new Animated.Value(0)).current;
+  const edgeBackGestureSideRef = useRef(null);
+  const edgeBackLatestGestureRef = useRef({ side: "left", distance: 0, velocity: 0 });
+  const edgeBackTriggeredRef = useRef(false);
+  const getEdgeBackGestureSide = useCallback((gesture) => {
+    if (!isIosEdgeBackGuide || videoUiOverlayOpen || playerSettingsOpen) return null;
+    if (gesture.x0 <= PLAYER_EDGE_BACK_WIDTH) return "left";
+    return null;
+  }, [isIosEdgeBackGuide, playerSettingsOpen, videoUiOverlayOpen]);
+  const getEdgeBackGestureDistance = useCallback((side, gesture) => (
+    side === "left" ? Math.max(0, gesture.dx) : Math.max(0, -gesture.dx)
+  ), []);
+  const shouldClaimEdgeBackGesture = useCallback((gesture) => {
+    const side = getEdgeBackGestureSide(gesture);
+    if (!side) return false;
+    const distance = getEdgeBackGestureDistance(side, gesture);
+    if (distance < PLAYER_EDGE_BACK_CLAIM_DISTANCE) return false;
+    return distance > Math.max(6, Math.abs(gesture.dy) * 0.65);
+  }, [getEdgeBackGestureDistance, getEdgeBackGestureSide]);
+  const resetEdgeBackGesture = useCallback((side = "left") => {
+    edgeBackGestureSideRef.current = null;
+    edgeBackLatestGestureRef.current = { side, distance: 0, velocity: 0 };
+    Animated.spring(playerEdgeBackProgress, {
+      toValue: 0,
+      stiffness: 340,
+      damping: 29,
+      mass: 0.7,
+      useNativeDriver: true,
+      isInteraction: false,
+    }).start();
+  }, [playerEdgeBackProgress]);
+  const triggerEdgeBack = useCallback(() => {
+    if (edgeBackTriggeredRef.current) return;
+    edgeBackTriggeredRef.current = true;
+    onBack?.();
+  }, [onBack]);
+  const completeEdgeBackGesture = useCallback((side = "left") => {
+    edgeBackGestureSideRef.current = null;
+    edgeBackLatestGestureRef.current = { side, distance: 0, velocity: 0 };
+    Animated.timing(playerEdgeBackProgress, {
+      toValue: 1.16,
+      duration: 120,
+      easing: Easing.out(Easing.cubic),
+      useNativeDriver: true,
+      isInteraction: false,
+    }).start(({ finished }) => {
+      playerEdgeBackProgress.setValue(0);
+      if (finished) triggerEdgeBack();
+    });
+  }, [playerEdgeBackProgress, triggerEdgeBack]);
+  const finishEdgeBackGesture = useCallback((gesture) => {
+    const side = edgeBackGestureSideRef.current || edgeBackLatestGestureRef.current.side || getEdgeBackGestureSide(gesture);
+    if (!side) {
+      resetEdgeBackGesture();
+      return;
+    }
+    const distance = Math.max(
+      getEdgeBackGestureDistance(side, gesture),
+      edgeBackLatestGestureRef.current.distance || 0,
+    );
+    const velocity = Math.max(
+      side === "left" ? Math.max(0, gesture.vx) : Math.max(0, -gesture.vx),
+      edgeBackLatestGestureRef.current.velocity || 0,
+    );
+    const shouldGoBack =
+      distance >= PLAYER_EDGE_BACK_RELEASE_DISTANCE ||
+      (velocity >= PLAYER_EDGE_BACK_RELEASE_VELOCITY && distance >= PLAYER_EDGE_BACK_RELEASE_VELOCITY_DISTANCE);
+
+    if (shouldGoBack) completeEdgeBackGesture(side);
+    else resetEdgeBackGesture(side);
+  }, [completeEdgeBackGesture, getEdgeBackGestureDistance, getEdgeBackGestureSide, resetEdgeBackGesture]);
+  const edgeBackPanResponder = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: () => false,
+    onStartShouldSetPanResponderCapture: () => false,
+    onMoveShouldSetPanResponder: (_, gesture) => shouldClaimEdgeBackGesture(gesture),
+    onMoveShouldSetPanResponderCapture: (_, gesture) => shouldClaimEdgeBackGesture(gesture),
+    onPanResponderGrant: (_, gesture) => {
+      const side = getEdgeBackGestureSide(gesture) || "left";
+      playerEdgeBackProgress.stopAnimation();
+      edgeBackGestureSideRef.current = side;
+      edgeBackLatestGestureRef.current = { side, distance: 0, velocity: 0 };
+      edgeBackTriggeredRef.current = false;
+    },
+    onPanResponderMove: (_, gesture) => {
+      const side = edgeBackGestureSideRef.current || getEdgeBackGestureSide(gesture);
+      if (!side) return;
+      const distance = getEdgeBackGestureDistance(side, gesture);
+      const velocity = side === "left" ? Math.max(0, gesture.vx) : Math.max(0, -gesture.vx);
+      edgeBackLatestGestureRef.current = { side, distance, velocity };
+      const ratio = Math.max(0, Math.min(1, distance / PLAYER_EDGE_BACK_DISTANCE));
+      playerEdgeBackProgress.setValue(Math.pow(ratio, 0.86));
+    },
+    onPanResponderRelease: (_, gesture) => finishEdgeBackGesture(gesture),
+    onPanResponderTerminate: (_, gesture) => finishEdgeBackGesture(gesture),
+    onPanResponderTerminationRequest: () => false,
+  }), [finishEdgeBackGesture, getEdgeBackGestureDistance, getEdgeBackGestureSide, playerEdgeBackProgress, shouldClaimEdgeBackGesture]);
+  const finishEdgeBackHandleGesture = useCallback((gesture) => {
+    const side = edgeBackGestureSideRef.current || getEdgeBackGestureSide(gesture);
+    if (!side) return;
+    const distance = Math.max(
+      getEdgeBackGestureDistance(side, gesture),
+      edgeBackLatestGestureRef.current.distance || 0,
+    );
+    const velocity = Math.max(
+      side === "left" ? Math.max(0, gesture.vx) : Math.max(0, -gesture.vx),
+      edgeBackLatestGestureRef.current.velocity || 0,
+    );
+    const shouldGoBack =
+      distance >= PLAYER_EDGE_BACK_RELEASE_DISTANCE ||
+      (velocity >= PLAYER_EDGE_BACK_RELEASE_VELOCITY && distance >= PLAYER_EDGE_BACK_RELEASE_VELOCITY_DISTANCE);
+
+    if (shouldGoBack) completeEdgeBackGesture(side);
+    else resetEdgeBackGesture(side);
+  }, [completeEdgeBackGesture, getEdgeBackGestureDistance, getEdgeBackGestureSide, resetEdgeBackGesture]);
+  const edgeBackHandlePanResponder = useMemo(() => PanResponder.create({
+    onStartShouldSetPanResponder: (_, gesture) => !!getEdgeBackGestureSide(gesture),
+    onStartShouldSetPanResponderCapture: (_, gesture) => !!getEdgeBackGestureSide(gesture),
+    onMoveShouldSetPanResponder: () => true,
+    onMoveShouldSetPanResponderCapture: () => true,
+    onPanResponderGrant: (_, gesture) => {
+      const side = getEdgeBackGestureSide(gesture) || "left";
+      playerEdgeBackProgress.stopAnimation();
+      playerEdgeBackProgress.setValue(0.35);
+      edgeBackGestureSideRef.current = side;
+      edgeBackLatestGestureRef.current = { side, distance: 0, velocity: 0 };
+      edgeBackTriggeredRef.current = false;
+    },
+    onPanResponderMove: (_, gesture) => {
+      const side = edgeBackGestureSideRef.current || getEdgeBackGestureSide(gesture);
+      if (!side) return;
+      const distance = getEdgeBackGestureDistance(side, gesture);
+      const velocity = side === "left" ? Math.max(0, gesture.vx) : Math.max(0, -gesture.vx);
+      edgeBackLatestGestureRef.current = { side, distance, velocity };
+      const ratio = Math.max(0.35, Math.min(1, distance / PLAYER_EDGE_BACK_DISTANCE));
+      playerEdgeBackProgress.setValue(Math.pow(ratio, 0.86));
+    },
+    onPanResponderRelease: (_, gesture) => finishEdgeBackHandleGesture(gesture),
+    onPanResponderTerminate: (_, gesture) => finishEdgeBackHandleGesture(gesture),
+    onPanResponderTerminationRequest: () => false,
+  }), [finishEdgeBackHandleGesture, getEdgeBackGestureDistance, getEdgeBackGestureSide, playerEdgeBackProgress]);
+  const playerEdgeBackAnimatedStyle = useMemo(() => ({
+    opacity: playerEdgeBackProgress.interpolate({
+      inputRange: [0, 1, 1.16],
+      outputRange: [1, 0.995, 0.98],
+      extrapolate: "clamp",
+    }),
+    transform: [
+      {
+        translateX: playerEdgeBackProgress.interpolate({
+          inputRange: [0, 1, 1.16],
+          outputRange: [0, 20, 30],
+          extrapolate: "clamp",
+        }),
+      },
+      {
+        scale: playerEdgeBackProgress.interpolate({
+          inputRange: [0, 1, 1.16],
+          outputRange: [1, 0.997, 0.994],
+          extrapolate: "clamp",
+        }),
+      },
+    ],
+  }), [playerEdgeBackProgress]);
+  const playerEdgeBackCueStyle = useMemo(() => ({
+    opacity: playerEdgeBackProgress.interpolate({
+      inputRange: [0, 0.08, 0.45, 1],
+      outputRange: [0, 0.12, 0.78, 1],
+      extrapolate: "clamp",
+    }),
+    transform: [
+      {
+        translateX: playerEdgeBackProgress.interpolate({
+          inputRange: [0, 1],
+          outputRange: [-18, 5],
+          extrapolate: "clamp",
+        }),
+      },
+      {
+        scale: playerEdgeBackProgress.interpolate({
+          inputRange: [0, 1],
+          outputRange: [0.82, 1],
+          extrapolate: "clamp",
+        }),
+      },
+    ],
+  }), [playerEdgeBackProgress]);
   const webPlayerChromeAnimatedStyle = useMemo(() => ({
     opacity: webPlayerChromeOpacity,
     transform: [{
@@ -6008,6 +6893,36 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
     Keyboard.dismiss();
     setShowCourseAi(false);
   }, []);
+  function openLecturePicker() {
+    closeCourseAi();
+    setShowNotes(false);
+    setShowDescription(false);
+    setPlayerSettingsOpen(false);
+    setLecturePage(Math.floor(activeIndex / lecturePageSize));
+    setShowLectures(true);
+  }
+
+  function openLectureNotes() {
+    closeCourseAi();
+    setShowLectures(false);
+    setShowDescription(false);
+    setPlayerSettingsOpen(false);
+    setShowNotes(true);
+  }
+
+  useEffect(() => {
+    if (Platform.OS !== "android") return undefined;
+    const sub = BackHandler.addEventListener("hardwareBackPress", () => {
+      if (showCourseAi) { closeCourseAi(); return true; }
+      if (showLectures) { setShowLectures(false); return true; }
+      if (showNotes) { setShowNotes(false); return true; }
+      if (showDescription) { setShowDescription(false); return true; }
+      if (playerSettingsOpen) { setPlayerSettingsOpen(false); return true; }
+      onBack?.();
+      return true;
+    });
+    return () => sub.remove();
+  }, [closeCourseAi, onBack, playerSettingsOpen, showCourseAi, showDescription, showLectures, showNotes]);
   const goToLecture = useCallback((index) => {
     if (!Number.isInteger(index) || index < 0 || index >= videos.length) return;
     setShowLectures(false);
@@ -6043,20 +6958,68 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
   }, [activeIndex, courseId, user?._id, user?.sessionId, videos]);
 
   useEffect(() => {
-    ScreenCapture.preventScreenCaptureAsync(PROTECTED_VIDEO_CAPTURE_KEY).catch(() => {});
+    let active = true;
+    let fetching = false;
+    let operations = Promise.resolve();
+    const applyPolicy = (allowed) => {
+      operations = operations.catch(() => {}).then(() => {
+        if (!active) return;
+        return allowed
+          ? ScreenCapture.allowScreenCaptureAsync(PROTECTED_VIDEO_CAPTURE_KEY)
+          : ScreenCapture.preventScreenCaptureAsync(PROTECTED_VIDEO_CAPTURE_KEY);
+      }).catch(() => {});
+    };
+    const refreshPolicy = async () => {
+      if (fetching) return;
+      fetching = true;
+      const controller = new AbortController();
+      const timeout = setTimeout(() => controller.abort(), 10000);
+      try {
+        const response = await fetch(`${API_BASE}/api/screen-capture-policy`, { signal: controller.signal, cache: 'no-store' });
+        if (!response.ok) throw new Error('Policy unavailable');
+        const policy = await response.json();
+        applyPolicy(policy.screenCaptureAllowed === true);
+      } catch {
+        applyPolicy(false);
+      } finally {
+        clearTimeout(timeout);
+        fetching = false;
+      }
+    };
+    applyPolicy(false);
+    refreshPolicy();
+    const timer = setInterval(refreshPolicy, 30000);
+    const subscription = AppState.addEventListener('change', state => {
+      if (state === 'active') refreshPolicy();
+    });
     return () => {
-      ScreenCapture.allowScreenCaptureAsync(PROTECTED_VIDEO_CAPTURE_KEY).catch(() => {});
+      active = false;
+      clearInterval(timer);
+      subscription.remove();
+      operations.catch(() => {}).then(() => ScreenCapture.allowScreenCaptureAsync(PROTECTED_VIDEO_CAPTURE_KEY)).catch(() => {});
     };
   }, []);
 
   useEffect(() => {
-    if (preloadedVideos) return; // already have videos, skip fetch
-    if (!user?._id || !user?.sessionId) { setError("Subscription required."); setLoading(false); return; }
-    session.requestJson(`/api/courses/${courseId}/videos`)
-      .then(d => { setVideos(d.videos || []); })
-      .catch(e => setError(e.message))
-      .finally(() => setLoading(false));
-  }, [courseId, session, user?._id, user?.sessionId]);
+    if (preloadedVideos) { setLoading(false); return; }
+    let cancelled = false;
+    requestCourseVideos(session, user, courseId)
+      .then(d => {
+        if (cancelled) return;
+        const freshVideos = Array.isArray(d?.videos) ? d.videos.filter(video => !video.locked) : [];
+        setVideos(previous => {
+          if (!preloadedVideos) return freshVideos;
+          return mergeVideoListWithDetails(previous, freshVideos);
+        });
+      })
+      .catch(e => {
+        if (!cancelled && !preloadedVideos) setError(e.message);
+      })
+      .finally(() => {
+        if (!cancelled) setLoading(false);
+      });
+    return () => { cancelled = true; };
+  }, [courseId, preloadedVideos, session, user?._id, user?.sessionId]);
 
   useEffect(() => {
     setCourseAiInput("");
@@ -6085,80 +7048,30 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
       });
     } catch {}
   }
-
-  function downloadActiveLesson() {
-    if (!activeVideo) return;
-    if (!activeBunnyGuid) {
-      Alert.alert("Download unavailable", "This lesson is not available for offline download.");
-      return;
-    }
-    if (!hasCourseAccess(user)) {
-      Alert.alert("Subscription Required", "Upgrade your plan to download videos for offline viewing.");
-      return;
-    }
-    if (activeDownloadDone) {
-      Alert.alert("Downloaded", "This video is already saved offline.", [
-        { text: "Cancel", style: "cancel" },
-        { text: "Open Downloads", onPress: onGoToDownloads },
-      ]);
-      return;
-    }
-    if (!activeDownloadBusy) onDownload?.(activeVideo, courseId, course?.title);
+  async function shareLesson(lesson) {
+    try {
+      const lessonIndex = videos.indexOf(lesson);
+      const lessonShareUrl = buildSkillomateVideoUrl(WEB_APP_BASE, {
+        courseId,
+        videoId: getVideoKey(lesson, lessonIndex >= 0 ? lessonIndex : 0),
+      });
+      await Share.share({
+        title: lesson?.title || "Skillomate lecture",
+        message: `${lesson?.title || "Skillomate lecture"}\n${lessonShareUrl}`,
+        url: lessonShareUrl,
+      });
+    } catch {}
   }
 
   async function sendCourseAiMessage(promptText = courseAiInput) {
     const question = promptText.trim();
     if (!question || courseAiEntry.pending) return;
     if (!AI_FEATURE_ENABLED) {
-      updateCourseAi([...courseAiEntry.messages, { role: "assistant", content: "AI is paused for now." }]);
+      updateCourseAi([...courseAiEntry.messages, { role: "assistant", failed: true, content: "AI is paused for now." }]);
       return;
     }
     if (!user?._id || !user?.sessionId) {
-      updateCourseAi([...courseAiEntry.messages, { role: "assistant", content: "Please log in again before using Course AI." }]);
-      return;
-    }
-    try {
-      const consent = await session.requestJson("/api/ai/consent");
-      if (!isAiConsentCurrent(consent)) {
-        const allowed = await new Promise(resolve => {
-          Alert.alert(
-            "Nex AI Privacy",
-            `Your question, up to 12 recent chat messages, and relevant lesson context will be processed by ${(consent.providerNames || ["external AI providers"]).join(", ")}. Your name is not sent.`,
-            [
-              {
-                text: "Not Now",
-                style: "cancel",
-                onPress: async () => {
-                  await session.requestJson("/api/ai/consent", {
-                    method: "PUT",
-                    headers: { "Content-Type": "application/json" },
-                    body: JSON.stringify({ granted: false }),
-                  }).catch(() => {});
-                  resolve(false);
-                },
-              },
-              {
-                text: "Allow",
-                onPress: async () => {
-                  try {
-                    const saved = await session.requestJson("/api/ai/consent", {
-                      method: "PUT",
-                      headers: { "Content-Type": "application/json" },
-                      body: JSON.stringify({ granted: true }),
-                    });
-                    resolve(isAiConsentCurrent(saved));
-                  } catch (_) {
-                    resolve(false);
-                  }
-                },
-              },
-            ]
-          );
-        });
-        if (!allowed) return;
-      }
-    } catch (_) {
-      Alert.alert("AI privacy unavailable", "Your privacy choice could not be checked. No AI request was sent.");
+      updateCourseAi([...courseAiEntry.messages, { role: "assistant", failed: true, content: "Please log in again before using Course AI." }]);
       return;
     }
     const messagesWithQuestion = [...courseAiEntry.messages, { role: "user", content: question }];
@@ -6171,14 +7084,17 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
       return;
     }
     try {
-      const data = await session.requestJson("/api/course-ai/chat", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ userId: user._id, courseId, videoTitle: activeTitle, videoDescription: activeDescription, question, messages: courseAiMessages }),
+      const data = await requestTutor({
+        baseUrl: API_BASE, user, question, courseId,
+        lessonId: activeVideo?._id || activeVideo?.id,
+        conversationId: courseAiEntry.conversationId,
+        messages: courseAiMessages, assistantName: "Course AI", session,
       });
-      updateCourseAi([...messagesWithQuestion, { role: "assistant", id: data.messageId, content: data.answer }], false);
-    } catch {
-      updateCourseAi([...messagesWithQuestion, { role: "assistant", content: "AI is unavailable right now. Please try again." }], false);
+      updateCourseAi([...messagesWithQuestion, { role: "assistant", id: data.messageId, content: data.answer, provider: data.provider, privateAccount: data.privateAccount, outcome: data.outcome }], false);
+    } catch (error) {
+      if (["SESSION_CHANGED", "SESSION_EXPIRED"].includes(error.code)) { updateCourseAi(messagesWithQuestion, false); return; }
+      updateCourseAi([...messagesWithQuestion, { role: "assistant", failed: true, outcome: error.outcome,
+        content: error.name === "AbortError" ? "Nex AI took too long. Please try again." : error.message || "Nex AI is temporarily unavailable. Please try again." }], false);
     }
   }
 
@@ -6198,145 +7114,184 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
   );
 
   return (
-    <View style={{ flex: 1, backgroundColor: "#000" }}
-      onLayout={e => setListHeight(e.nativeEvent.layout.height)}>
+    <Animated.View style={[{ flex: 1, backgroundColor: "#000" }, playerEdgeBackAnimatedStyle]}
+      onLayout={e => setListHeight(e.nativeEvent.layout.height)}
+      {...(isIosEdgeBackGuide ? edgeBackPanResponder.panHandlers : {})}>
+      <View style={s.reelsSafeFrame}>
       <FlatList
         ref={flatListRef}
         data={videos} keyExtractor={i => i._id}
         showsVerticalScrollIndicator={false}
         initialScrollIndex={initialIndex ?? 0}
-        snapToInterval={listHeight} snapToAlignment="start"
-        pagingEnabled
+        snapToInterval={reelFrameHeight} snapToAlignment="start"
         decelerationRate="fast" disableIntervalMomentum
-        bounces={false}
-        overScrollMode="never"
         scrollEnabled={reelScrollEnabled}
-        initialNumToRender={2}
+        initialNumToRender={3}
         maxToRenderPerBatch={3}
         windowSize={5}
-        updateCellsBatchingPeriod={32}
-        removeClippedSubviews={false}
+        updateCellsBatchingPeriod={16}
+        removeClippedSubviews={ANDROID_CLIPPED_SUBVIEWS}
         scrollEventThrottle={16}
-        renderItem={({ item, index }) => (
-          <VideoItem video={item} courseId={courseId} course={course} user={user}
-            onComplete={() => { /* Completion comes from validated progress responses. */ }}
-            onProgress={async (currentTime, duration) => {
-              await onVideoProgress?.(courseId, getVideoKey(item, index), currentTime, duration);
-            }}
-            onSettingsOpenChange={open => {
-              if (index === activeIndex) setPlayerSettingsOpen(open);
-            }}
-            playerChromeHiddenOverride={index === activeIndex && playerChromeHidden}
-            onPlayerChromeHiddenChange={hidden => {
-              if (index === activeIndex) setPlayerChromeHidden(hidden);
-            }}
-            onPlayerChromeReveal={() => {
-              if (index === activeIndex) schedulePlayerChromeHide();
-            }}
-            onHoldSpeedChange={active => {
-              if (index === activeIndex) setPlayerHoldSpeedActive(active);
-            }}
-            onExitFullscreen={() => {
-              if (index === activeIndex) onBack?.();
-            }}
-            onEnded={() => {
-              if (index === activeIndex && index < videos.length - 1) {
-                flatListRef.current?.scrollToIndex({ index: index + 1, animated: true });
-              }
-            }}
-            isActive={index === activeIndex && !videoUiOverlayOpen} height={listHeight}
-            suspendSurface={index === activeIndex && videoUiOverlayOpen}
-            initialTime={index === (initialIndex ?? 0) ? (initialTime ?? 0) : 0}
-            localPath={downloads?.[getBunnyGuid(item)]?.status === "done" ? downloads[getBunnyGuid(item)].path : null} />
-        )}
+        renderItem={({ item, index }) => {
+          const isCurrent = index === activeIndex;
+          const isNearActive = Math.abs(index - activeIndex) <= 1;
+          const itemTitle = item?.title || "";
+          const itemDescription = plainCourseDescription(getVideoDescription(item)) || "No description available.";
+          const itemSummary = itemDescription === "No description available." ? "" : itemDescription;
+          const itemLessonLabel = videos.length ? `Lecture ${Math.min(videos.length, index + 1)}/${videos.length}` : "Lecture";
+          const cellAccessibilityHidden = !isCurrent || videoUiOverlayOpen;
+          const cellChromeHidden = cellAccessibilityHidden || playerChromeHidden;
+          const cellChromePointerEvents = cellChromeHidden ? "none" : "box-none";
+          const itemDownload = downloads?.[getDownloadId(item, index, courseId)];
+          const itemLocalPath = itemDownload?.status === "done" ? (itemDownload.playbackPath || itemDownload.path) : null;
+          const itemIsOffline = !!itemLocalPath;
+          return (
+            <View style={[s.reelItem, { height: reelFrameHeight }]}
+              accessibilityElementsHidden={cellAccessibilityHidden}
+              importantForAccessibility={cellAccessibilityHidden ? "no-hide-descendants" : "auto"}>
+              <VideoItem video={item} courseId={courseId} course={course} user={user}
+                onComplete={() => { /* Completion comes from validated progress responses. */ }}
+                onProgress={async (currentTime, duration) => {
+                  await onVideoProgress?.(courseId, getVideoKey(item, index), currentTime, duration);
+                }}
+                onSettingsOpenChange={open => {
+                  if (isCurrent) setPlayerSettingsOpen(open);
+                }}
+                playerChromeHiddenOverride={isCurrent && playerChromeHidden}
+                onPlayerChromeHiddenChange={hidden => {
+                  if (isCurrent) setPlayerChromeHidden(hidden);
+                }}
+                onPlayerChromeReveal={() => {
+                  if (isCurrent) schedulePlayerChromeHide();
+                }}
+                onHoldSpeedChange={active => {
+                  if (isCurrent) setPlayerHoldSpeedActive(active);
+                }}
+                onEnded={() => {
+                  if (isCurrent && index < videos.length - 1) {
+                    flatListRef.current?.scrollToIndex({ index: index + 1, animated: true });
+                  }
+                }}
+                isActive={isCurrent && !videoUiOverlayOpen} height={reelFrameHeight}
+                suspendSurface={isCurrent && videoUiOverlayOpen}
+                initialTime={index === (initialIndex ?? 0) ? (initialTime ?? 0) : 0}
+                localPath={itemLocalPath}
+              >
+              {isNearActive && renderWebPlayerChrome && (
+                <Animated.View
+                  style={[s.webPlayerTopBar, webPlayerChromeAnimatedStyle]}
+                  pointerEvents={cellChromePointerEvents}
+                  accessibilityElementsHidden={cellChromeHidden}
+                  importantForAccessibility={cellChromeHidden ? "no-hide-descendants" : "auto"}
+                >
+                  <SafeAreaView edges={["left", "right"]} style={s.webPlayerTopSafeArea} pointerEvents="box-none">
+                    <TouchableOpacity
+                      onPress={onBack}
+                      style={s.webPlayerTopBtn}
+                      hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                      accessibilityRole="button"
+                      accessibilityLabel="Back"
+                    >
+                      <Ionicons name="arrow-back" size={22} color={C.primary} />
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      onPress={() => setShowDescription(true)}
+                      style={s.webPlayerLecturePill}
+                      hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+                      accessibilityRole="button"
+                      accessibilityLabel={`Open lesson information for ${itemLessonLabel}`}
+                    >
+                      <Text style={s.webPlayerLectureLabel} numberOfLines={1}>{itemLessonLabel}</Text>
+                      {itemIsOffline && (
+                        <View style={s.webPlayerOfflineBadge} pointerEvents="none">
+                          <Ionicons name="arrow-down-circle" size={11} color="#fff" />
+                          <Text style={s.webPlayerOfflineText} numberOfLines={1}>Offline</Text>
+                        </View>
+                      )}
+                      <Ionicons name="chevron-up-circle-outline" size={14} color={C.primary} />
+                    </TouchableOpacity>
+                    <View style={{ flex: 1 }} />
+                    <TouchableOpacity
+                      onPress={openLectureNotes}
+                      style={s.webPlayerTopBtn}
+                      hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                      accessibilityRole="button"
+                      accessibilityLabel="Open lecture notes and prompts"
+                    >
+                      <Ionicons name="document-text-outline" size={21} color={C.primary} />
+                    </TouchableOpacity>
+                    <TouchableOpacity
+                      onPress={() => onReportProblem?.(`courses/${courseId}/lectures/${getVideoKey(item, index)}`)}
+                      style={s.webPlayerTopBtn}
+                      hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
+                      accessibilityRole="button"
+                      accessibilityLabel="Report a problem with this lecture"
+                    >
+                      <Ionicons name="flag-outline" size={21} color={C.primary} />
+                    </TouchableOpacity>
+                  </SafeAreaView>
+                </Animated.View>
+              )}
+              {isNearActive && !playerSettingsOpen && renderWebPlayerChrome && (
+                <Animated.View
+                  style={[s.webPlayerSideRail, webPlayerChromeAnimatedStyle]}
+                  pointerEvents={cellChromePointerEvents}
+                  accessibilityElementsHidden={cellChromeHidden}
+                  importantForAccessibility={cellChromeHidden ? "no-hide-descendants" : "auto"}
+                >
+                  <TouchableOpacity onPress={() => user?._id ? setShowCourseAi(true) : onRequireSignIn?.()} style={s.webPlayerRailBtn} accessibilityRole="button" accessibilityLabel="Ask Course AI">
+                    <Ionicons name="sparkles" size={20} color="#fff" />
+                    <Text style={s.webPlayerRailText}>AI chat</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={openLecturePicker} style={s.webPlayerRailBtn} accessibilityRole="button" accessibilityLabel="Open course lectures">
+                    <Ionicons name="layers-outline" size={21} color="#fff" />
+                    <Text style={s.webPlayerRailText}>Lectures</Text>
+                  </TouchableOpacity>
+                  <TouchableOpacity onPress={() => shareLesson(item)} style={s.webPlayerRailBtn} accessibilityRole="button" accessibilityLabel="Share lecture">
+                    <Ionicons name="share-social-outline" size={21} color="#fff" />
+                    <Text style={s.webPlayerRailText}>Share</Text>
+                  </TouchableOpacity>
+                  <LessonDownloadButton video={item} index={index} courseId={courseId} courseTitle={course?.title}
+                    download={itemDownload} onDownload={onDownloadVideo} variant="rail" />
+                </Animated.View>
+              )}
+              {isNearActive && !playerSettingsOpen && renderWebPlayerChrome && (
+                <Animated.View style={[s.webPlayerMeta, webPlayerChromeAnimatedStyle]} pointerEvents={cellChromePointerEvents}
+                  accessibilityElementsHidden={cellChromeHidden}
+                  importantForAccessibility={cellChromeHidden ? "no-hide-descendants" : "auto"}>
+                  <TouchableOpacity
+                    onPress={() => setShowDescription(true)}
+                    activeOpacity={0.86}
+                    style={s.webPlayerMetaButton}
+                    accessibilityRole="button"
+                    accessibilityLabel={`Open lesson information. ${itemTitle || itemLessonLabel}`}
+                  >
+                    <Text style={s.webPlayerTitle} numberOfLines={1}>{itemTitle || "Lesson"}</Text>
+                    {!!itemSummary && <Text style={s.webPlayerDescription} numberOfLines={2}>{itemLessonLabel} - {itemSummary}</Text>}
+                  </TouchableOpacity>
+                </Animated.View>
+              )}
+              </VideoItem>
+            </View>
+          );
+        }}
         onViewableItemsChanged={onViewable}
         viewabilityConfig={vcRef.current}
-        getItemLayout={(_, i) => ({ length: listHeight, offset: listHeight * i, index: i })}
+        getItemLayout={(_, i) => ({ length: reelFrameHeight, offset: reelFrameHeight * i, index: i })}
       />
+      </View>
 
-      {renderWebPlayerChrome && (
-      <Animated.View
-        style={[s.webPlayerTopBar, webPlayerChromeAnimatedStyle]}
-        pointerEvents={playerChromeHidden ? "none" : "box-none"}
-        importantForAccessibility={playerChromeHidden ? "no-hide-descendants" : "auto"}
-      >
-        <SafeAreaView style={s.webPlayerTopSafeArea} pointerEvents="box-none">
-          <TouchableOpacity
-            onPress={onBack}
-            style={s.webPlayerTopBtn}
-            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-            accessibilityRole="button"
-            accessibilityLabel="Back"
-          >
-            <Ionicons name="arrow-back" size={22} color={C.primary} />
-          </TouchableOpacity>
-          <Text style={s.webPlayerLectureLabel} numberOfLines={1}>{activeLessonLabel}</Text>
-          <View style={{ flex: 1 }} />
-          <TouchableOpacity
-            onPress={() => setShowNotes(true)}
-            style={s.webPlayerTopBtn}
-            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-            accessibilityRole="button"
-            accessibilityLabel="Open lecture notes and prompts"
-          >
-            <Ionicons name="document-text-outline" size={21} color={C.primary} />
-          </TouchableOpacity>
-          <TouchableOpacity
-            onPress={reportActiveLesson}
-            style={s.webPlayerTopBtn}
-            hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-            accessibilityRole="button"
-            accessibilityLabel="Report a problem with this lecture"
-          >
-            <Ionicons name="flag-outline" size={21} color={C.primary} />
-          </TouchableOpacity>
-        </SafeAreaView>
-      </Animated.View>
-      )}
-      {!playerSettingsOpen && renderWebPlayerChrome && (
-        <Animated.View
-          style={[s.webPlayerSideRail, webPlayerChromeAnimatedStyle]}
-          pointerEvents={playerChromeHidden ? "none" : "box-none"}
-          importantForAccessibility={playerChromeHidden ? "no-hide-descendants" : "auto"}
+      {isIosEdgeBackGuide && !videoUiOverlayOpen && !playerSettingsOpen && (
+        <View
+          style={[s.playerEdgeBackStrip, s.playerEdgeBackStripLeft]}
+          pointerEvents="box-only"
+          accessible={false}
+          {...edgeBackHandlePanResponder.panHandlers}
         >
-          <TouchableOpacity onPress={() => setShowCourseAi(true)} style={s.webPlayerRailBtn} accessibilityRole="button" accessibilityLabel="Ask Course AI">
-            <Ionicons name="sparkles" size={20} color="#fff" />
-            <Text style={s.webPlayerRailText}>AI chat</Text>
-          </TouchableOpacity>
-          <TouchableOpacity onPress={() => setShowLectures(true)} style={s.webPlayerRailBtn} accessibilityRole="button" accessibilityLabel="Open course lectures">
-            <Ionicons name="layers-outline" size={21} color="#fff" />
-            <Text style={s.webPlayerRailText}>Lectures</Text>
-          </TouchableOpacity>
-          <TouchableOpacity
-            onPress={downloadActiveLesson}
-            style={s.webPlayerRailBtn}
-            disabled={activeDownloadBusy}
-            accessibilityRole="button"
-            accessibilityLabel={
-              activeDownloadBusy
-                ? `Downloading ${activeTitle || "current lecture"}, ${Math.round((activeDownload?.progress || 0) * 100)} percent`
-                : activeDownloadDone
-                  ? `Current lecture is downloaded`
-                  : `Download current lecture ${activeTitle || ""}`.trim()
-            }
-            accessibilityState={{ disabled: activeDownloadBusy, busy: activeDownloadBusy }}
-          >
-            {activeDownloadBusy
-              ? <ActivityIndicator size="small" color="#fff" />
-              : <Ionicons name={activeDownloadDone ? "checkmark-circle" : "download-outline"} size={21} color="#fff" />}
-            <Text style={s.webPlayerRailText}>{activeDownloadLabel}</Text>
-          </TouchableOpacity>
-          <TouchableOpacity onPress={shareActiveLesson} style={s.webPlayerRailBtn} accessibilityRole="button" accessibilityLabel="Share lecture">
-            <Ionicons name="share-social-outline" size={21} color="#fff" />
-            <Text style={s.webPlayerRailText}>Share</Text>
-          </TouchableOpacity>
-        </Animated.View>
-      )}
-      {!playerSettingsOpen && renderWebPlayerChrome && (
-        <Animated.View style={[s.webPlayerMeta, webPlayerChromeAnimatedStyle]} pointerEvents="none">
-          <Text style={s.webPlayerTitle} numberOfLines={1}>{activeTitle || "Lesson"}</Text>
-          {!!activeSummary && <Text style={s.webPlayerDescription} numberOfLines={2}>{activeLessonLabel} - {activeSummary}</Text>}
-        </Animated.View>
+          <Animated.View style={[s.playerEdgeBackCue, playerEdgeBackCueStyle]} pointerEvents="none">
+            <Ionicons name="chevron-back" size={23} color="#fff" />
+          </Animated.View>
+        </View>
       )}
 
       <Modal visible={showDescription} transparent animationType="slide" onRequestClose={() => setShowDescription(false)}>
@@ -6345,12 +7300,31 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
           <View style={s.descriptionSheet}>
             <View style={s.descriptionHandle} />
             <View style={s.descriptionHeader}>
-              <Text style={s.descriptionTitle} numberOfLines={2}>{activeTitle || "Video description"}</Text>
+              <View style={{ flex: 1 }}>
+                <Text style={s.descriptionEyebrow} numberOfLines={1}>{course?.title || "Skillomate course"}</Text>
+                <Text style={s.descriptionTitle}>{activeTitle || "Video description"}</Text>
+              </View>
               <TouchableOpacity onPress={() => setShowDescription(false)} style={s.descriptionClose} accessibilityRole="button" accessibilityLabel="Close lesson information">
                 <Ionicons name="close" size={20} color="#fff" />
               </TouchableOpacity>
             </View>
             <ScrollView nestedScrollEnabled keyboardShouldPersistTaps="handled" style={s.descriptionScroll} contentContainerStyle={s.descriptionContent}>
+              <View style={s.descriptionSummaryCard}>
+                <View style={s.descriptionMetaRow}>
+                  <View style={s.descriptionMetaPill}>
+                    <Ionicons name="play-circle-outline" size={14} color={C.primary} />
+                    <Text style={s.descriptionMetaText}>{activeLessonLabel}</Text>
+                  </View>
+                  {!!activeDurationLabel && (
+                    <View style={s.descriptionMetaPill}>
+                      <Ionicons name="time-outline" size={14} color={C.primary} />
+                      <Text style={s.descriptionMetaText}>{activeDurationLabel}</Text>
+                    </View>
+                  )}
+                </View>
+                {!!activeSummary && <Text style={s.descriptionSummaryText} numberOfLines={4}>{activeSummary}</Text>}
+              </View>
+
               <View style={s.lessonNotesBlock}>
                 <View style={s.lessonNotesBlockHeader}>
                   <Ionicons name="information-circle-outline" size={16} color={C.primary} />
@@ -6358,52 +7332,6 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
                 </View>
                 <Text selectable style={s.descriptionBody}>{activeDescription}</Text>
               </View>
-
-              {hasSeparateNotes && (
-                <View style={s.lessonNotesBlock}>
-                  <View style={s.lessonNotesBlockHeader}>
-                    <Ionicons name="reader-outline" size={16} color={C.primary} />
-                    <Text style={s.lessonNotesBlockTitle}>Lecture Notes</Text>
-                  </View>
-                  <Text selectable style={s.lessonNotesBody}>{activeNotes}</Text>
-                </View>
-              )}
-
-              {activePrompts.length > 0 && (
-                <View style={s.lessonNotesBlock}>
-                  <View style={s.lessonNotesBlockHeader}>
-                    <Ionicons name="sparkles-outline" size={16} color={C.primary} />
-                    <Text style={s.lessonNotesBlockTitle}>Practice Prompts</Text>
-                  </View>
-                  {activePrompts.map((prompt, index) => (
-                    <View key={`${prompt}-${index}`} style={s.lessonPromptCard}>
-                      <Text style={s.lessonPromptIndex}>{String(index + 1).padStart(2, "0")}</Text>
-                      <Text selectable style={s.lessonPromptText}>{prompt}</Text>
-                    </View>
-                  ))}
-                </View>
-              )}
-
-              {activeResources.length > 0 && (
-                <View style={s.lessonNotesBlock}>
-                  <View style={s.lessonNotesBlockHeader}>
-                    <Ionicons name="link-outline" size={16} color={C.primary} />
-                    <Text style={s.lessonNotesBlockTitle}>Resources</Text>
-                  </View>
-                  {activeResources.map((resource, index) => (
-                    <TouchableOpacity
-                      key={`${resource.title}-${index}`}
-                      style={s.lessonResourceRow}
-                      onPress={() => resource.url ? openSafeExternalUrl(resource.url, "resource") : null}
-                      accessibilityRole="button"
-                      accessibilityLabel={`Open resource ${resource.title}`}
-                    >
-                      <Text style={s.lessonResourceTitle} numberOfLines={2}>{resource.title}</Text>
-                      <Ionicons name="open-outline" size={16} color={C.primary} />
-                    </TouchableOpacity>
-                  ))}
-                </View>
-              )}
             </ScrollView>
           </View>
         </View>
@@ -6532,6 +7460,7 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
                       {thumbnailUrl ? (
                         <RemoteThumbnailImage
                           imageUrl={thumbnailUrl}
+                          fallbackImageUrl={getCourseThumbnailUri(course, true)}
                           screen="Player lecture picker"
                           courseId={courseId}
                           borderRadius={8}
@@ -6557,7 +7486,7 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
       </Modal>
 
       <Modal visible={showCourseAi} transparent animationType="slide" onRequestClose={closeCourseAi}>
-        <KeyboardAvoidingView style={s.courseAiOverlay} behavior={Platform.OS === "ios" ? "padding" : "height"}>
+        <KeyboardAvoidingView style={s.courseAiOverlay} behavior={Platform.OS === "ios" ? "padding" : undefined}>
           <Pressable style={StyleSheet.absoluteFill} onPress={closeCourseAi} accessible={false} />
           <View style={s.courseAiSheet}>
             <View style={s.courseAiHandle} />
@@ -6575,7 +7504,9 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
                 <View key={i} style={[s.courseAiMessage, msg.role === "user" && s.courseAiMessageUser]}>
                   {msg.role !== "user" && <View style={s.courseAiAvatar}><Ionicons name="sparkles" size={15} color={C.onPrimary} /></View>}
                   <View style={[s.courseAiBubble, msg.role === "user" && s.courseAiBubbleUser]}>
-                    <AiMarkdownText content={msg.content} style={[s.courseAiBubbleText, msg.role === "user" && s.courseAiBubbleTextUser]} />
+                    {msg.role === "user"
+                      ? <Text style={[s.courseAiBubbleText, s.courseAiBubbleTextUser]}>{msg.content}</Text>
+                      : <AiMarkdownText content={msg.content} style={s.courseAiBubbleText} />}
                   </View>
                 </View>
               ))}
@@ -6584,6 +7515,16 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
                   <View style={s.courseAiAvatar}><Ionicons name="sparkles" size={15} color={C.onPrimary} /></View>
                   <View style={s.courseAiBubble}><ActivityIndicator color={C.primary} size="small" /></View>
                 </View>
+              )}
+              {!courseAiLoading && retryCourseAiQuestion && (
+                <TouchableOpacity
+                  style={s.courseAiPrompt}
+                  onPress={() => sendCourseAiMessage(retryCourseAiQuestion)}
+                  accessibilityRole="button"
+                  accessibilityLabel="Retry lesson question"
+                >
+                  <Text style={s.courseAiPromptText}>Try again</Text>
+                </TouchableOpacity>
               )}
               {!courseAiLoading && !courseAiMessages.some(message => message.role === "user") && ["Summarize this video", "Explain this topic simply", "Give me practice questions"].map(p => (
                 <TouchableOpacity key={p} style={s.courseAiPrompt} onPress={() => sendCourseAiMessage(p)} accessibilityRole="button" accessibilityLabel={`Ask Course AI: ${p}`}>
@@ -6600,6 +7541,7 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
                 onChangeText={setCourseAiInput}
                 onSubmitEditing={() => sendCourseAiMessage()}
                 editable={!courseAiLoading}
+                disableFullscreenUI
                 accessibilityLabel="Message Course AI"
               />
               <TouchableOpacity style={s.courseAiSend} onPress={() => sendCourseAiMessage()} disabled={courseAiLoading} accessibilityRole="button" accessibilityLabel="Send Course AI message">
@@ -6609,7 +7551,7 @@ function ReelsScreen({ courseId, course, initialIndex, initialTime, onBack, onRe
           </View>
         </KeyboardAvoidingView>
       </Modal>
-    </View>
+    </Animated.View>
   );
 }
 
@@ -6675,33 +7617,16 @@ function VideoListScreen({
   course,
   onSelectVideo,
   onBack,
-  restoreScrollOffset = 0,
-  playlistLoading = false,
-  playlistError = "",
-  onRetryPlaylist,
+  backLabel = "Back to courses",
   downloads,
-  onDownload,
-  onDeleteDownload,
-  hasAccess,
-  onGoToHome,
-  onGoToCourses,
-  onGoToAI,
-  onGoToDownloads,
-  onGoToProfile,
-  aiRobotId,
-  showBottomNav = true,
+  onDownloadVideo,
+  loadingLessons = false,
+  lessonLoadError = "",
+  onRetryLessons,
 }) {
-  const insets = useSafeAreaInsets();
-  const navClearance = Platform.OS === "ios" ? 82 + insets.bottom : 94;
+  const { width } = useWindowDimensions();
+  const isTablet = width >= 768;
   const [showCourseNotes, setShowCourseNotes] = useState(false);
-  const lessonListRef = useRef(null);
-  const normalizedRestoreOffset = Math.max(0, Number(restoreScrollOffset) || 0);
-  const scrollOffsetRef = useRef(normalizedRestoreOffset);
-  const restoreScrollAppliedRef = useRef(normalizedRestoreOffset === 0);
-  const initialContentOffset = useMemo(
-    () => ({ x: 0, y: normalizedRestoreOffset }),
-    [normalizedRestoreOffset]
-  );
   const videos = useMemo(
     () => (course.videos || []).slice().sort((a, b) => a.order - b.order),
     [course.videos]
@@ -6716,29 +7641,6 @@ function VideoListScreen({
     () => [...new Set(videos.flatMap(video => getVideoPrompts(video)))].slice(0, 8),
     [videos]
   );
-  const openLessonAtIndex = useCallback((index) => {
-    onSelectVideo(index, scrollOffsetRef.current);
-  }, [onSelectVideo]);
-  const restoreLessonListScroll = useCallback(() => {
-    if (restoreScrollAppliedRef.current || normalizedRestoreOffset <= 0) return;
-    restoreScrollAppliedRef.current = true;
-    lessonListRef.current?.scrollToOffset({ offset: normalizedRestoreOffset, animated: false });
-  }, [normalizedRestoreOffset]);
-  const lectureSearchReferences = useMemo(
-    () => videos.map((video, index) => {
-      const title = video.title || `Video ${index + 1}`;
-      const durationLabel = getVideoDurationLabel(video);
-      return {
-        key: video._id || `lecture-${index}`,
-        title,
-        subtitle: `Lecture ${index + 1}${durationLabel ? ` · ${durationLabel}` : ""}`,
-        icon: "play-circle",
-        fn: () => openLessonAtIndex(index),
-        keywords: `${title} lecture ${index + 1} lesson ${index + 1}`,
-      };
-    }),
-    [openLessonAtIndex, videos]
-  );
   const courseResources = useMemo(() => {
     const resources = [];
     if (course.notesUrl) resources.push({ title: "Course notes PDF", url: course.notesUrl });
@@ -6751,12 +7653,12 @@ function VideoListScreen({
   return (
     <View style={{ flex: 1, backgroundColor: C.bg }}>
       <StatusBar barStyle={C.isDark ? "light-content" : "dark-content"} backgroundColor={C.white} />
-      <SafeAreaView style={{ backgroundColor: C.white }}>
-        <View style={s.pageHeader}>
+      <SafeAreaView edges={["top", "left", "right"]} style={{ backgroundColor: C.white }}>
+        <View style={[s.pageHeader, isTablet && s.tabletContentFrame]}>
           <TouchableOpacity onPress={onBack} style={s.iconBtn}
             hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
             accessibilityRole="button"
-            accessibilityLabel="Back to courses"
+            accessibilityLabel={backLabel}
           >
             <Ionicons name="arrow-back" size={22} color={C.text} />
           </TouchableOpacity>
@@ -6776,83 +7678,74 @@ function VideoListScreen({
       </SafeAreaView>
 
       {videos.length === 0 ? (
-        <ScrollView
-          style={{ marginBottom: navClearance }}
-          contentContainerStyle={{ padding: 16, paddingBottom: 24, gap: 10 }}
-        >
+        <ScrollView contentContainerStyle={[{ padding: 16, paddingBottom: Platform.OS === "ios" ? 40 : 28 }, isTablet && s.tabletListContent]}>
           <ExpandableCourseDescription description={courseDescription} />
-          {playlistLoading ? (
-            <>
-              <View style={s.coursePlaylistLoadingCard} accessibilityRole="progressbar" accessibilityLabel="Loading course lessons">
+          <View style={[s.centered, { minHeight: 260, paddingHorizontal: 20 }]}>
+            {loadingLessons ? (
+              <>
                 <ActivityIndicator color={C.primary} />
-                <View style={{ flex: 1 }}>
-                  <Text style={s.coursePlaylistLoadingTitle}>Opening course</Text>
-                  <Text style={s.coursePlaylistLoadingText}>Preparing your lessons…</Text>
-                </View>
-              </View>
-              {[0, 1, 2, 3, 4].map(index => (
-                <View key={index} style={[s.videoRow, s.coursePlaylistSkeletonRow]}>
-                  <View style={[s.videoThumbSmall, s.coursePlaylistSkeletonBlock]} />
-                  <View style={{ flex: 1, gap: 8 }}>
-                    <View style={[s.coursePlaylistSkeletonLine, { width: index % 2 ? "68%" : "82%" }]} />
-                    <View style={[s.coursePlaylistSkeletonLine, { width: "34%", opacity: 0.65 }]} />
-                  </View>
-                </View>
-              ))}
-            </>
-          ) : playlistError ? (
-            <View style={s.coursePlaylistErrorCard}>
-              <Ionicons name="cloud-offline-outline" size={28} color={C.primary} />
-              <Text style={s.coursePlaylistLoadingTitle}>Lessons could not load</Text>
-              <Text style={s.coursePlaylistLoadingText}>{playlistError}</Text>
-              <TouchableOpacity style={[s.btn, s.btnFill, { marginTop: 6 }]} onPress={onRetryPlaylist} accessibilityRole="button" accessibilityLabel="Retry loading course lessons">
-                <Text style={s.btnText}>Retry</Text>
-              </TouchableOpacity>
-            </View>
-          ) : (
-            <View style={[s.centered, { minHeight: 260 }]}>
+                <Text style={{ color: C.text, fontSize: 16, fontWeight: "800", marginTop: 14 }}>Loading lessons</Text>
+                <Text style={{ color: C.textSub, fontSize: 13, lineHeight: 19, textAlign: "center", marginTop: 6 }}>
+                  Opening the course now. Lesson data will appear in a moment.
+                </Text>
+              </>
+            ) : lessonLoadError ? (
+              <>
+                <Ionicons name="cloud-offline-outline" size={36} color={C.primary} />
+                <Text style={{ color: C.text, fontSize: 16, fontWeight: "800", marginTop: 14 }}>Could not load lessons</Text>
+                <Text style={{ color: C.textSub, fontSize: 13, lineHeight: 19, textAlign: "center", marginTop: 6 }}>{lessonLoadError}</Text>
+                {typeof onRetryLessons === "function" ? (
+                  <TouchableOpacity
+                    style={[s.btn, s.btnFill, { minWidth: 132, marginTop: 16 }]}
+                    onPress={onRetryLessons}
+                    accessibilityRole="button"
+                    accessibilityLabel="Retry loading course lessons"
+                  >
+                    <Text style={s.btnText}>Retry</Text>
+                  </TouchableOpacity>
+                ) : null}
+              </>
+            ) : (
               <Text style={{ color: C.textSub }}>No videos in this course yet.</Text>
-            </View>
-          )}
+            )}
+          </View>
         </ScrollView>
       ) : (
         <FlatList
-          ref={lessonListRef}
           data={videos}
           keyExtractor={(item, i) => item._id || String(i)}
-          style={{ marginBottom: navClearance }}
-          contentContainerStyle={{ padding: 16, paddingBottom: 24, gap: 10 }}
+          contentContainerStyle={[{ padding: 16, paddingBottom: Platform.OS === "ios" ? 40 : 28, gap: 10 }, isTablet && s.tabletListContent]}
           initialNumToRender={8}
           maxToRenderPerBatch={8}
           windowSize={7}
           updateCellsBatchingPeriod={40}
-          removeClippedSubviews={false}
+          removeClippedSubviews={ANDROID_CLIPPED_SUBVIEWS}
           keyboardShouldPersistTaps="handled"
           scrollEventThrottle={16}
-          contentOffset={initialContentOffset}
-          onContentSizeChange={restoreLessonListScroll}
-          onScroll={event => {
-            scrollOffsetRef.current = Math.max(0, event.nativeEvent.contentOffset.y);
-          }}
           ListHeaderComponent={courseDescription ? <ExpandableCourseDescription description={courseDescription} /> : null}
           renderItem={({ item, index }) => {
             const durationLabel = getVideoDurationLabel(item);
-            const bunnyGuid = getBunnyGuid(item);
-            const bunnyLibraryId = getBunnyLibraryId(item);
+            const downloadId = getDownloadId(item, index, course?._id || course?.id);
             const thumbnailUrl = getHomeLessonThumbnailUrl(item, course);
-            const dl = bunnyGuid ? downloads?.[bunnyGuid] : null;
+            const dl = downloadId ? downloads?.[downloadId] : null;
+            const isDownloading = dl?.status === "downloading";
+            const downloadProgress = Math.max(0, Math.min(100, Math.round((dl?.progress || 0) * 100)));
             return (
-              <TouchableOpacity
+              <MotionPressable
                 style={s.videoRow}
-                onPress={() => openLessonAtIndex(index)}
+                onPress={() => onSelectVideo(index)}
+                pressScale={0.99}
+                pressOpacity={0.92}
+                android_ripple={{ color: C.isDark ? "rgba(231,188,104,0.1)" : "rgba(197,139,42,0.1)", borderless: false }}
                 accessibilityRole="button"
-                accessibilityLabel={`Play lesson ${index + 1}: ${item.title || `Video ${index + 1}`}${durationLabel ? `, ${durationLabel}` : ""}`}
-                accessibilityHint="Opens the lesson player"
+                accessibilityLabel={`${item.locked ? "Premium lesson" : item.isFree ? "Play free lesson" : "Play lesson"} ${index + 1}: ${item.title || `Video ${index + 1}`}${durationLabel ? `, ${durationLabel}` : ""}`}
+                accessibilityHint={item.locked ? "Opens membership options" : "Opens the lesson player"}
               >
                 <View style={s.videoThumbSmall}>
                   {thumbnailUrl ? (
                     <RemoteThumbnailImage
                       imageUrl={thumbnailUrl}
+                      fallbackImageUrl={getCourseThumbnailUri(course, true)}
                       screen="Course lesson row"
                       courseId={course?._id}
                       borderRadius={8}
@@ -6863,7 +7756,7 @@ function VideoListScreen({
                     </View>
                   )}
                   <View style={s.videoThumbPlay}>
-                    <Ionicons name="play" size={10} color="#fff" />
+                    <Ionicons name={item.locked ? "lock-closed" : "play"} size={10} color="#fff" />
                   </View>
                   {!!durationLabel && (
                     <View style={s.videoDurationBadge}>
@@ -6878,78 +7771,26 @@ function VideoListScreen({
                 </View>
                 <View style={{ flex: 1 }}>
                   <Text style={s.videoRowTitle} numberOfLines={2}>{item.title || `Video ${index + 1}`}</Text>
-                  {dl?.status === "downloading" && (
+                  <Text style={{ color: C.textSub, fontSize: 12, marginTop: 4 }}>{item.locked ? "Premium lesson" : item.isFree ? "Free · No sign-in required" : "Included with your membership"}</Text>
+                  {isDownloading && (
                     <View style={s.dlProgressBar}>
-                      <View style={[s.dlProgressFill, { width: `${Math.round((dl.progress || 0) * 100)}%` }]} />
+                      <View style={[s.dlProgressFill, { width: `${downloadProgress}%` }]} />
                     </View>
                   )}
                 </View>
-                {bunnyGuid ? (
-                  <TouchableOpacity
-                    style={s.videoDownloadButton}
-                    hitSlop={{ top: 10, bottom: 10, left: 10, right: 10 }}
-                    disabled={dl?.status === "downloading"}
-                    onPress={event => {
-                      event.stopPropagation?.();
-                      if (!hasAccess) { Alert.alert("Subscription Required", "Upgrade your plan to download videos for offline viewing."); return; }
-                      if (dl?.status === "done") {
-                        Alert.alert("Downloaded", "This video is saved offline.", [
-                          { text: "Cancel", style: "cancel" },
-                          { text: "Delete", style: "destructive", onPress: () => onDeleteDownload?.(bunnyGuid) },
-                        ]);
-                      } else if (dl?.status !== "downloading") {
-                        onDownload?.(item, course._id, course.title);
-                      }
-                    }}
-                    accessibilityRole="button"
-                    accessibilityLabel={
-                      !hasAccess
-                        ? `Download locked for ${item.title || `lesson ${index + 1}`}`
-                        : dl?.status === "done"
-                          ? `Manage downloaded lesson ${item.title || index + 1}`
-                          : dl?.status === "downloading"
-                            ? `Downloading ${item.title || `lesson ${index + 1}`}, ${Math.round((dl.progress || 0) * 100)} percent`
-                            : `Download lesson ${index + 1}: ${item.title || `Video ${index + 1}`}`
-                    }
-                    accessibilityState={{ disabled: dl?.status === "downloading", busy: dl?.status === "downloading" }}
-                  >
-                    {!hasAccess ? (
-                      <Ionicons name="lock-closed" size={20} color={C.textMuted} />
-                    ) : dl?.status === "done" ? (
-                      <Ionicons name="checkmark-circle" size={22} color={C.primary} />
-                    ) : dl?.status === "downloading" ? (
-                      <ActivityIndicator size="small" color={C.primary} />
-                    ) : (
-                      <Ionicons name="download-outline" size={22} color={C.textMuted} />
-                    )}
-                  </TouchableOpacity>
-                ) : (
-                  <Ionicons name="chevron-forward" size={16} color={C.textMuted} />
-                )}
-              </TouchableOpacity>
+                <LessonDownloadButton video={item} index={index} courseId={course?._id || course?.id}
+                  courseTitle={course?.title} download={dl} onDownload={onDownloadVideo} />
+                <Ionicons name="chevron-forward" size={16} color={C.textMuted} />
+              </MotionPressable>
             );
           }}
         />
       )}
 
-      {showBottomNav ? <BottomNav
-        active="courses"
-        onHome={onGoToHome || onBack}
-        onCourses={onGoToCourses || (() => {})}
-        onAI={onGoToAI}
-        onDownloads={onGoToDownloads}
-        onProfile={onGoToProfile}
-        aiRobotId={aiRobotId}
-        forceDark
-        persistent
-        searchReferences={lectureSearchReferences}
-        searchPlaceholder="Search lectures"
-      /> : null}
-
       <Modal visible={showCourseNotes} transparent animationType="slide" onRequestClose={() => setShowCourseNotes(false)}>
         <View style={s.courseNotesOverlay}>
           <Pressable style={StyleSheet.absoluteFill} onPress={() => setShowCourseNotes(false)} accessible={false} />
-          <View style={s.courseNotesSheet}>
+          <View style={[s.courseNotesSheet, isTablet && s.courseNotesSheetTablet]}>
             <View style={s.courseNotesHandle} />
             <View style={s.courseNotesHeader}>
               <View style={{ flex: 1 }}>
@@ -7066,20 +7907,46 @@ function HomeAutoplayPreview({ item, fallbackCourse }) {
   );
 }
 
-const HOME_PALETTE = {
-  background: "#0D0D0B",
-  surface: "#171714",
-  surfaceRaised: "#1C1C18",
-  surfaceSoft: "#23231E",
-  border: "#302E28",
-  borderStrong: "#454137",
-  text: "#F5F1E8",
-  textSecondary: "#B8B0A5",
-  textMuted: "#8D867D",
-  gold: "#E7BC68",
-  goldSoft: "#E7BC68",
-  success: "#7F9A67",
-};
+function buildHomePalette(theme) {
+  if (!theme.isDark) {
+    return {
+      background: theme.background,
+      surface: theme.surface,
+      surfaceRaised: theme.surfaceElevated,
+      surfaceSoft: theme.surfaceWarm,
+      border: theme.border,
+      borderStrong: theme.borderStrong,
+      text: theme.text,
+      textSecondary: theme.textSecondary,
+      textMuted: theme.textMuted,
+      gold: theme.primary,
+      goldSoft: "#E7BC68",
+      success: theme.success,
+      onGold: theme.onPrimary,
+      dangerSurface: "#FFF1F1",
+      dangerBorder: "#F3B5B5",
+    };
+  }
+  return {
+    background: "#0D0D0B",
+    surface: "#171714",
+    surfaceRaised: "#1C1C18",
+    surfaceSoft: "#23231E",
+    border: "#302E28",
+    borderStrong: "#454137",
+    text: "#F5F1E8",
+    textSecondary: "#B8B0A5",
+    textMuted: "#8D867D",
+    gold: "#E7BC68",
+    goldSoft: "#E7BC68",
+    success: "#7F9A67",
+    onGold: "#17130B",
+    dangerSurface: "#140707",
+    dangerBorder: "#A30B0B",
+  };
+}
+
+let HOME_PALETTE = buildHomePalette(C);
 
 function getHomeLessonThumbnailUrl(lesson, course) {
   return getLessonThumbnailUrl(lesson, course);
@@ -7095,6 +7962,7 @@ function HomeMedia({ course, lesson, borderRadius = 12, screen = "Home media" })
       </View>
       <RemoteThumbnailImage
         imageUrl={imageUrl}
+        fallbackImageUrl={getCourseThumbnailUri(course, true)}
         screen={screen}
         courseId={course?._id}
         borderRadius={borderRadius}
@@ -7123,9 +7991,12 @@ function HomeSectionHeader({ title, onSeeAll, actionLabel = "See All" }) {
 
 function FeaturedCourseHero({ course, onPress }) {
   return (
-    <View
+    <MotionPressable
       style={homeStyles.featuredHero}
-      onTouchEnd={onPress}
+      onPress={onPress}
+      pressScale={0.995}
+      pressOpacity={0.92}
+      android_ripple={{ color: "rgba(231,188,104,0.18)", borderless: false }}
       accessible
       accessibilityRole="button"
       accessibilityLabel={`Start learning ${course.title}`}
@@ -7136,9 +8007,9 @@ function FeaturedCourseHero({ course, onPress }) {
         pointerEvents="none"
       >
         <Text style={homeStyles.featuredButtonText}>Start Learning</Text>
-        <Ionicons name="arrow-forward" size={15} color="#17130B" />
+        <Ionicons name="arrow-forward" size={15} color={HOME_PALETTE.onGold} />
       </View>
-    </View>
+    </MotionPressable>
   );
 }
 
@@ -7152,10 +8023,12 @@ function ContinueLearningCard({ course, lessonCount, resumeIndex, progressPercen
   const action = isComplete ? "Review Course" : isStarted ? "Continue" : "Start Course";
 
   return (
-    <TouchableOpacity
+    <MotionPressable
       style={homeStyles.continueCard}
       onPress={onPress}
-      activeOpacity={0.88}
+      pressScale={0.99}
+      pressOpacity={0.9}
+      android_ripple={{ color: "rgba(231,188,104,0.12)", borderless: false }}
       accessibilityRole="button"
       accessibilityLabel={`${action}: ${course.title}`}
     >
@@ -7179,7 +8052,7 @@ function ContinueLearningCard({ course, lessonCount, resumeIndex, progressPercen
         </Text>
       </View>
       <Ionicons name="chevron-forward" size={18} color={HOME_PALETTE.gold} />
-    </TouchableOpacity>
+    </MotionPressable>
   );
 }
 
@@ -7212,10 +8085,12 @@ function HomeLessonCard({ course, lesson, index, width, displayTitle, onPress, c
   const duration = getVideoDurationLabel(lesson);
   const order = Number(lesson?.order) || index + 1;
   return (
-    <TouchableOpacity
+    <MotionPressable
       style={[compact ? homeStyles.quickCard : homeStyles.lessonCard, width ? { width } : null]}
       onPress={onPress}
-      activeOpacity={0.88}
+      pressScale={0.985}
+      pressOpacity={0.9}
+      android_ripple={{ color: "rgba(231,188,104,0.12)", borderless: false }}
       accessibilityRole="button"
       accessibilityLabel={`Play lesson ${order}: ${lesson?.title || "Lesson"}`}
     >
@@ -7228,7 +8103,7 @@ function HomeLessonCard({ course, lesson, index, width, displayTitle, onPress, c
       </View>
       <Text style={compact ? homeStyles.quickTitle : homeStyles.lessonTitle} numberOfLines={2}>{displayTitle || lesson?.title}</Text>
       {!compact ? <Text style={homeStyles.lessonNumber}>Lesson {order}</Text> : null}
-    </TouchableOpacity>
+    </MotionPressable>
   );
 }
 
@@ -7245,7 +8120,7 @@ function LessonCarousel({ course, lessons, cardWidth, onPressLesson }) {
       nestedScrollEnabled
       scrollEventThrottle={16}
       decelerationRate="fast"
-      removeClippedSubviews={false}
+      removeClippedSubviews={ANDROID_CLIPPED_SUBVIEWS}
     >
       {lessons.map((lesson, index) => (
         <HomeLessonCard
@@ -7255,6 +8130,35 @@ function LessonCarousel({ course, lessons, cardWidth, onPressLesson }) {
           index={index}
           width={cardWidth}
           onPress={() => onPressLesson(lesson)}
+        />
+      ))}
+    </ScrollView>
+  );
+}
+
+function MixedLessonCarousel({ items, cardWidth, onPressLesson }) {
+  const swipeBoundaryProps = useHorizontalSwipeBoundaryProps();
+
+  return (
+    <ScrollView
+      {...swipeBoundaryProps}
+      horizontal
+      showsHorizontalScrollIndicator={false}
+      contentContainerStyle={homeStyles.horizontalContent}
+      directionalLockEnabled
+      nestedScrollEnabled
+      scrollEventThrottle={16}
+      decelerationRate="fast"
+      removeClippedSubviews={ANDROID_CLIPPED_SUBVIEWS}
+    >
+      {items.map((item, index) => (
+        <HomeLessonCard
+          key={item.key || `${item.course?._id || "course"}-${getVideoKey(item.lesson, index)}`}
+          course={item.course}
+          lesson={item.lesson}
+          index={item.index ?? index}
+          width={cardWidth}
+          onPress={() => onPressLesson(item.lesson, item.course)}
         />
       ))}
     </ScrollView>
@@ -7285,8 +8189,8 @@ function LearningRoadmap({ stages, onPressStage }) {
                 current && homeStyles.roadmapStepCurrent,
               ]}>
                 {complete
-                  ? <Ionicons name="checkmark" size={15} color="#17130B" />
-                  : <Text style={[homeStyles.roadmapStepText, current && { color: "#17130B" }]}>{index + 1}</Text>}
+                  ? <Ionicons name="checkmark" size={15} color={HOME_PALETTE.onGold} />
+                  : <Text style={[homeStyles.roadmapStepText, current && { color: HOME_PALETTE.onGold }]}>{index + 1}</Text>}
               </View>
               {index < stages.length - 1 ? (
                 <View style={[homeStyles.roadmapLine, complete && homeStyles.roadmapLineComplete]} />
@@ -7335,7 +8239,7 @@ function ProjectCarousel({ course, projects, onPressProject }) {
       nestedScrollEnabled
       scrollEventThrottle={16}
       decelerationRate="fast"
-      removeClippedSubviews={false}
+      removeClippedSubviews={ANDROID_CLIPPED_SUBVIEWS}
     >
       {projects.map(project => (
         <TouchableOpacity
@@ -7364,22 +8268,27 @@ function LessonListSection({ course, lessons, onPressLesson, screen = "Home less
     <View style={homeStyles.latestList}>
       {lessons.map((lesson, index) => {
         const duration = getVideoDurationLabel(lesson);
+        const itemCourse = lesson.__homeCourse || course;
+        const showCourseTitle = itemCourse?.title && itemCourse?._id !== course?._id;
+        const rowKey = lesson.__homeKey || getVideoKey(lesson, index);
         return (
           <TouchableOpacity
-            key={getVideoKey(lesson, index)}
+            key={rowKey}
             style={homeStyles.latestRow}
-            onPress={() => onPressLesson(lesson)}
+            onPress={() => onPressLesson(lesson, itemCourse)}
             activeOpacity={0.86}
             accessibilityRole="button"
             accessibilityLabel={`Open lesson ${lesson.order || index + 1}: ${lesson.title}`}
           >
             <View style={homeStyles.latestThumb}>
-              <HomeMedia course={course} lesson={lesson} borderRadius={9} screen={screen} />
+              <HomeMedia course={itemCourse} lesson={lesson} borderRadius={9} screen={screen} />
               <View style={homeStyles.latestPlay}><Ionicons name="play" size={9} color="#FFFFFF" /></View>
             </View>
             <View style={{ flex: 1, minWidth: 0 }}>
               <Text style={homeStyles.latestTitle} numberOfLines={2}>{lesson.title}</Text>
-              <Text style={homeStyles.latestMeta}>Lesson {lesson.order || index + 1}{duration ? ` • ${duration}` : ""}</Text>
+              <Text style={homeStyles.latestMeta} numberOfLines={1}>
+                {showCourseTitle ? `${itemCourse.title} • ` : ""}Lesson {lesson.order || index + 1}{duration ? ` • ${duration}` : ""}
+              </Text>
             </View>
             <Ionicons name="chevron-forward" size={17} color={HOME_PALETTE.textMuted} />
           </TouchableOpacity>
@@ -7393,7 +8302,7 @@ function ChallengeCard({ title, steps, completedCount, onPress }) {
   return (
     <TouchableOpacity style={homeStyles.challengeCard} onPress={onPress} activeOpacity={0.9} accessibilityRole="button" accessibilityLabel={`Start the 7-Day Challenge: ${title}`}>
       <View style={homeStyles.challengeIcon}>
-        <Ionicons name="calendar-clear" size={29} color="#17130B" />
+        <Ionicons name="calendar-clear" size={29} color={HOME_PALETTE.onGold} />
       </View>
       <View style={{ flex: 1, minWidth: 0 }}>
         <Text style={homeStyles.challengeKicker}>7-DAY CHALLENGE</Text>
@@ -7401,34 +8310,38 @@ function ChallengeCard({ title, steps, completedCount, onPress }) {
         <Text style={homeStyles.challengeText}>A step-by-step plan using {steps.length} real lessons.</Text>
         <Text style={homeStyles.challengeProgress}>{completedCount}/{steps.length} days complete</Text>
       </View>
-      <Ionicons name="arrow-forward-circle" size={28} color="#17130B" />
+      <Ionicons name="arrow-forward-circle" size={28} color={HOME_PALETTE.onGold} />
     </TouchableOpacity>
   );
 }
 
-const homeStyles = StyleSheet.create({
+function createHomeStyles(HOME_PALETTE) {
+return StyleSheet.create({
   root: { flex: 1, backgroundColor: HOME_PALETTE.background },
   header: { paddingTop: ANDROID_STATUS_BAR_INSET, backgroundColor: HOME_PALETTE.background, borderBottomWidth: StyleSheet.hairlineWidth, borderBottomColor: HOME_PALETTE.border },
-  headerActionsOnly: { paddingTop: 0 },
-  headerInner: { minHeight: 62, paddingHorizontal: 14, paddingVertical: 9, flexDirection: "row", alignItems: "center", justifyContent: "space-between" },
-  headerInnerActionsOnly: { minHeight: 52, justifyContent: "flex-end", paddingVertical: 4 },
+  headerInner: { minHeight: 62, paddingHorizontal: 14, paddingVertical: 9, flexDirection: "row", alignItems: "center", justifyContent: "flex-start", gap: 10 },
   headerInnerCompact: { paddingHorizontal: 10 },
-  brandRow: { flexDirection: "row", alignItems: "center", gap: 9 },
+  tabletFrame: { width: "100%", maxWidth: 920, alignSelf: "center" },
+  tabletScrollContent: { width: "100%", maxWidth: 920, alignSelf: "center", paddingBottom: 16 },
+  brandRow: { flex: 1, minWidth: 126, flexDirection: "row", alignItems: "center", gap: 9, overflow: "visible" },
   brandCopy: { flexShrink: 1 },
   brandIcon: { width: 36, height: 36, borderRadius: 9, alignItems: "center", justifyContent: "center", backgroundColor: HOME_PALETTE.surface, borderWidth: 1, borderColor: HOME_PALETTE.border },
   brandName: { color: HOME_PALETTE.text, fontSize: 17, lineHeight: 21, fontWeight: "800" },
   brandTagline: { color: HOME_PALETTE.textSecondary, fontSize: 11.5, lineHeight: 15, marginTop: 1 },
-  headerActions: { flexDirection: "row", alignItems: "center", gap: 9 },
+  headerActions: { marginLeft: "auto", flexShrink: 0, flexDirection: "row", alignItems: "center", gap: 7 },
   headerButton: { width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, borderRadius: MIN_TOUCH_TARGET / 2, alignItems: "center", justifyContent: "center", backgroundColor: HOME_PALETTE.surface, borderWidth: 1, borderColor: HOME_PALETTE.border, position: "relative" },
-  headerFlagButton: { width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, borderRadius: MIN_TOUCH_TARGET / 2, alignItems: "center", justifyContent: "center", backgroundColor: "#140707", borderWidth: 1, borderColor: "#A30B0B" },
+  headerFlagButton: { width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, borderRadius: MIN_TOUCH_TARGET / 2, alignItems: "center", justifyContent: "center", backgroundColor: HOME_PALETTE.dangerSurface, borderWidth: 1, borderColor: HOME_PALETTE.dangerBorder },
   headerDot: { position: "absolute", top: 10, right: 11, width: 7, height: 7, borderRadius: 4, backgroundColor: HOME_PALETTE.gold, borderWidth: 1, borderColor: HOME_PALETTE.surface },
-  profileButton: { width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, borderRadius: MIN_TOUCH_TARGET / 2, alignItems: "center", justifyContent: "center", borderWidth: 2, borderColor: HOME_PALETTE.gold },
-  scrollContent: { paddingTop: 10, paddingBottom: 118 },
+  profileButton: { width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, borderRadius: MIN_TOUCH_TARGET / 2, alignItems: "center", justifyContent: "center", overflow: "hidden", backgroundColor: HOME_PALETTE.surface, borderWidth: 1, borderColor: HOME_PALETTE.border },
+  scrollViewport: { flex: 1 },
+  tabletScrollViewport: { marginBottom: Platform.OS === "ios" ? 118 : 132 },
+  scrollContent: { paddingTop: 10, paddingBottom: Platform.OS === "ios" ? 112 : 118 },
   mediaFallback: { ...StyleSheet.absoluteFill, alignItems: "center", justifyContent: "center", padding: 10, backgroundColor: HOME_PALETTE.surfaceSoft },
   mediaFallbackText: { color: HOME_PALETTE.textSecondary, fontSize: 10, lineHeight: 13, fontWeight: "700", textAlign: "center", marginTop: 5 },
   featuredHero: { position: "relative", width: "auto", aspectRatio: 16 / 9, marginHorizontal: 14, borderRadius: 14, overflow: "hidden", backgroundColor: HOME_PALETTE.surface, borderWidth: 1, borderColor: HOME_PALETTE.borderStrong },
+  featuredHeroPressed: { opacity: 0.92, transform: [{ scale: 0.995 }] },
   featuredButton: { position: "absolute", left: 14, bottom: 14, zIndex: 6, minHeight: 40, flexDirection: "row", alignItems: "center", gap: 7, paddingHorizontal: 14, borderRadius: 8, backgroundColor: HOME_PALETTE.gold },
-  featuredButtonText: { color: "#17130B", fontSize: 13, lineHeight: 17, fontWeight: "900" },
+  featuredButtonText: { color: HOME_PALETTE.onGold, fontSize: 13, lineHeight: 17, fontWeight: "900" },
   section: { marginTop: 20 },
   sectionHeader: { minHeight: 26, flexDirection: "row", alignItems: "center", justifyContent: "space-between", gap: 12, paddingHorizontal: 14, marginBottom: 9 },
   sectionTitle: { flex: 1, color: HOME_PALETTE.text, fontSize: 18, lineHeight: 23, fontWeight: "800", letterSpacing: -0.15 },
@@ -7485,16 +8398,19 @@ const homeStyles = StyleSheet.create({
   latestMeta: { color: HOME_PALETTE.textSecondary, fontSize: 10.5, lineHeight: 14, marginTop: 4 },
   challengeCard: { marginHorizontal: 14, minHeight: 146, padding: 16, flexDirection: "row", alignItems: "center", gap: 13, borderRadius: 14, backgroundColor: HOME_PALETTE.goldSoft, borderWidth: 1, borderColor: "#F2D49A" },
   challengeIcon: { width: 48, height: 48, borderRadius: 12, alignItems: "center", justifyContent: "center", backgroundColor: "rgba(255,255,255,0.35)" },
-  challengeKicker: { color: "#5E4012", fontSize: 9.5, lineHeight: 13, fontWeight: "900", letterSpacing: 0.8 },
-  challengeTitle: { color: "#17130B", fontSize: 17, lineHeight: 21, fontWeight: "900", marginTop: 3 },
-  challengeText: { color: "#5A4829", fontSize: 11, lineHeight: 15, marginTop: 4 },
-  challengeProgress: { color: "#17130B", fontSize: 10.5, lineHeight: 14, fontWeight: "800", marginTop: 7 },
+  challengeKicker: { color: HOME_PALETTE.onGold, fontSize: 9.5, lineHeight: 13, fontWeight: "900", letterSpacing: 0.8 },
+  challengeTitle: { color: HOME_PALETTE.onGold, fontSize: 17, lineHeight: 21, fontWeight: "900", marginTop: 3 },
+  challengeText: { color: HOME_PALETTE.onGold, fontSize: 11, lineHeight: 15, marginTop: 4 },
+  challengeProgress: { color: HOME_PALETTE.onGold, fontSize: 10.5, lineHeight: 14, fontWeight: "800", marginTop: 7 },
   stateCard: { minHeight: 220, marginHorizontal: 14, alignItems: "center", justifyContent: "center", padding: 24, borderRadius: 14, backgroundColor: HOME_PALETTE.surface, borderWidth: 1, borderColor: HOME_PALETTE.border },
   stateTitle: { color: HOME_PALETTE.text, fontSize: 17, lineHeight: 22, fontWeight: "800", textAlign: "center", marginTop: 12 },
   stateText: { color: HOME_PALETTE.textSecondary, fontSize: 12, lineHeight: 17, textAlign: "center", marginTop: 6 },
   stateButton: { minHeight: MIN_TOUCH_TARGET, paddingHorizontal: 16, alignItems: "center", justifyContent: "center", borderRadius: 8, backgroundColor: HOME_PALETTE.gold, marginTop: 16 },
-  stateButtonText: { color: "#17130B", fontSize: 12, fontWeight: "900" },
+  stateButtonText: { color: HOME_PALETTE.onGold, fontSize: 12, fontWeight: "900" },
 });
+}
+
+let homeStyles = createHomeStyles(HOME_PALETTE);
 
 // ── HomeScreen ────────────────────────────────────────────────────────────────
 function LegacyHomeScreenDraft({ session, user, onGoToCourses, onGoToAI, onGoToDownloads, onGoToProfile, onGoToSubscription, onStartTrial, trialLoading = false, appleSubscription, onOpenTerms, onOpenPrivacy, onSelectCourse, onResumeCourse, onOpenHeroPreview, onReportProblem, courseProgress = {}, aiRobotId }) {
@@ -7599,7 +8515,7 @@ function LegacyHomeScreenDraft({ session, user, onGoToCourses, onGoToAI, onGoToD
       <StatusBar barStyle={C.isDark ? "light-content" : "dark-content"} backgroundColor={C.bg} />
 
       <View style={s.streamingHeader}>
-        <SafeAreaView>
+        <SafeAreaView edges={["top", "left", "right"]}>
           <View style={s.streamingHeaderInner}>
             <View>
               <View style={{ flexDirection: "row", alignItems: "center", gap: 8 }}>
@@ -7633,7 +8549,7 @@ function LegacyHomeScreenDraft({ session, user, onGoToCourses, onGoToAI, onGoToD
                 accessibilityRole="button"
                 accessibilityLabel="Open profile"
               >
-                <AvatarImage avatarId={user.avatar || "a1"} size={38} style={{ borderRadius: 0 }} />
+                <AccountAvatar user={user} size={38} style={{ borderRadius: 0 }} />
               </TouchableOpacity>
             </View>
           </View>
@@ -7887,24 +8803,8 @@ function LegacyHomeScreenDraft({ session, user, onGoToCourses, onGoToAI, onGoToD
 }
 
 // Only public catalog metadata survives Home unmounts; never cache playback grants.
-let homeCatalogCourse = selectHomeCatalogCourse(PRODUCTION_CATALOG_FALLBACK);
-
-function selectHomeCatalogCourse(courses) {
-  const candidates = [...courseArray(courses)];
-  candidates.sort((left, right) => {
-    const rightLessonCount = right.videos?.length || right.lessonCount || 0;
-    const leftLessonCount = left.videos?.length || left.lessonCount || 0;
-    const rightIsInfluencerMasterclass = rightLessonCount >= 35 && /ai\s*influencer/i.test(String(right?.title || "")) ? 1 : 0;
-    const leftIsInfluencerMasterclass = leftLessonCount >= 35 && /ai\s*influencer/i.test(String(left?.title || "")) ? 1 : 0;
-    if (rightIsInfluencerMasterclass !== leftIsInfluencerMasterclass) {
-      return rightIsInfluencerMasterclass - leftIsInfluencerMasterclass;
-    }
-    const lessonDifference = rightLessonCount - leftLessonCount;
-    if (lessonDifference) return lessonDifference;
-    return new Date(right.publishedAt || right.createdAt || 0).getTime() - new Date(left.publishedAt || left.createdAt || 0).getTime();
-  });
-  return candidates[0] || null;
-}
+let homeCatalogCourses = null;
+let courseListCache = null;
 
 function HomeScreen({
   session,
@@ -7923,12 +8823,13 @@ function HomeScreen({
   onReportProblem,
   courseProgress = {},
   aiRobotId,
-  suppressHeader = false,
+  onCatalogCoursesChange,
 }) {
   const { width } = useWindowDimensions();
+  const isTablet = width >= 768;
   const hasAccess = hasCourseAccess(user);
-  const [primaryCourse, setPrimaryCourse] = useState(() => homeCatalogCourse);
-  const [loading, setLoading] = useState(() => !homeCatalogCourse);
+  const [catalogCourses, setCatalogCourses] = useState(() => homeCatalogCourses || []);
+  const [loading, setLoading] = useState(() => !homeCatalogCourses);
   const [loadError, setLoadError] = useState("");
   const [reloadKey, setReloadKey] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
@@ -7945,61 +8846,87 @@ function HomeScreen({
   }, [loading, refreshing]);
 
   const refreshHome = useCallback(() => {
-    homeCatalogCourse = null;
+    homeCatalogCourses = null;
     setRefreshing(true);
     setReloadKey(value => value + 1);
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    let networkApplied = false;
 
     const homeAbort = new AbortController();
-    async function loadPrimaryCourse() {
-      setLoading(!homeCatalogCourse);
+    async function loadHomeCourses() {
+      setLoading(!homeCatalogCourses);
       setLoadError("");
-      setPrimaryCourse(homeCatalogCourse);
+      setCatalogCourses(homeCatalogCourses || []);
       try {
-        const richResponse = await fetchCourseCatalog(
-          TOP_COURSES_CACHE_KEY,
-          "/api/courses?summary=home",
-          { maxCacheAgeMs: 15000 }
-        ).catch(error => {
+        let catalogRequestError = null;
+        const richResponse = await fetchApiJson("/api/courses/top?limit=24", [], homeAbort.signal).catch(error => {
           if (homeAbort.signal.aborted) throw error;
+          catalogRequestError = error;
           return [];
         });
         if (cancelled) return;
 
-        const richCourses = courseArray(richResponse);
-        const fallbackCourses = richCourses.length
-          ? []
-          : await fetchCourseCatalog(ALL_COURSES_CACHE_KEY, "/api/courses?summary=1");
-        let course = selectHomeCatalogCourse(richCourses.length ? richCourses : fallbackCourses);
-        if (!course) {
-          networkApplied = true;
-          homeCatalogCourse = null;
-          setPrimaryCourse(null);
+        const richCourses = (Array.isArray(richResponse) ? richResponse : richResponse?.courses || []).filter(course => !course?.isMock);
+        const fallbackResponse = await fetchApiJson("/api/courses", [], homeAbort.signal).catch(error => {
+          if (homeAbort.signal.aborted) throw error;
+          catalogRequestError = error;
+          return [];
+        });
+        const fallbackCourses = (Array.isArray(fallbackResponse) ? fallbackResponse : fallbackResponse?.courses || []).filter(course => !course?.isMock);
+        const candidatesById = new Map();
+        [...richCourses, ...fallbackCourses].forEach(course => {
+          const key = String(course?._id || course?.slug || course?.title || "");
+          if (key) candidatesById.set(key, { ...(candidatesById.get(key) || {}), ...course });
+        });
+        const candidates = [...candidatesById.values()];
+        candidates.sort((left, right) => {
+          const rightLessonCount = right.videos?.length || right.lessonCount || 0;
+          const leftLessonCount = left.videos?.length || left.lessonCount || 0;
+          const rightIsFilmmakingMasterclass = rightLessonCount >= 8 && isFilmmakingCourseTitle(right?.title) ? 1 : 0;
+          const leftIsFilmmakingMasterclass = leftLessonCount >= 8 && isFilmmakingCourseTitle(left?.title) ? 1 : 0;
+          if (rightIsFilmmakingMasterclass !== leftIsFilmmakingMasterclass) {
+            return rightIsFilmmakingMasterclass - leftIsFilmmakingMasterclass;
+          }
+          const rightIsInfluencerMasterclass = rightLessonCount >= 35 && isInfluencerCourseTitle(right?.title) ? 1 : 0;
+          const leftIsInfluencerMasterclass = leftLessonCount >= 35 && isInfluencerCourseTitle(left?.title) ? 1 : 0;
+          if (rightIsInfluencerMasterclass !== leftIsInfluencerMasterclass) {
+            return rightIsInfluencerMasterclass - leftIsInfluencerMasterclass;
+          }
+          const lessonDifference = rightLessonCount - leftLessonCount;
+          if (lessonDifference) return lessonDifference;
+          return new Date(right.publishedAt || right.createdAt || 0).getTime() - new Date(left.publishedAt || left.createdAt || 0).getTime();
+        });
+
+        if (!candidates.length) {
+          if (catalogRequestError) throw catalogRequestError;
+          homeCatalogCourses = [];
+          setCatalogCourses([]);
           setLoadError("No published course is available right now.");
           return;
         }
 
         if (cancelled) return;
-        networkApplied = true;
-        homeCatalogCourse = course;
-        prefetchHomeCourseThumbnails(course);
-        setPrimaryCourse(course);
+        homeCatalogCourses = candidates;
+        setCatalogCourses(candidates);
         setLoading(false);
         if (hasAccess && user?._id && user?.sessionId) {
-          const playableData = await session.requestJson(`/api/courses/${course._id}/videos`).catch(() => null);
-          if (!cancelled && Array.isArray(playableData?.videos) && playableData.videos.length) {
-            course = { ...course, videos: playableData.videos, __homePlayableVideos: true };
+          const enrichedCourses = await Promise.all(candidates.slice(0, 6).map(async course => {
+            const playableData = await session.requestJson(`/api/courses/${course._id}/videos`).catch(() => null);
+            return Array.isArray(playableData?.videos) && playableData.videos.length
+              ? { ...course, videos: playableData.videos, __homePlayableVideos: true }
+              : course;
+          }));
+          if (!cancelled) {
+            const enrichedById = new Map(enrichedCourses.map(course => [String(course._id), course]));
+            const nextCourses = candidates.map(course => enrichedById.get(String(course._id)) || course);
+            setCatalogCourses(nextCourses);
           }
         }
-
-        if (!cancelled) setPrimaryCourse(course);
       } catch {
         if (!cancelled) {
-          setPrimaryCourse(homeCatalogCourse);
+          setCatalogCourses(homeCatalogCourses || []);
           setLoadError("Home could not load the course catalog. Check your connection and try again.");
         }
       } finally {
@@ -8007,19 +8934,20 @@ function HomeScreen({
       }
     }
 
-    readCatalogCache(AsyncStorage, TOP_COURSES_CACHE_KEY).then(cached => {
-      if (cancelled || networkApplied || !cached?.courses?.length) return;
-      const cachedCourse = selectHomeCatalogCourse(cached.courses);
-      if (!cachedCourse) return;
-      homeCatalogCourse = cachedCourse;
-      prefetchHomeCourseThumbnails(cachedCourse);
-      setPrimaryCourse(cachedCourse);
-      setLoading(false);
-    }).catch(() => {});
-    loadPrimaryCourse();
+    loadHomeCourses();
     return () => { cancelled = true; homeAbort.abort(); };
   }, [hasAccess, reloadKey, session, user?._id, user?.sessionId]);
 
+  const homeCourses = useMemo(
+    () => (Array.isArray(catalogCourses) ? catalogCourses : [])
+      .filter(item => item && !item.isMock)
+      .map(item => ({ ...item, videos: sortLessons(item.videos || []) })),
+    [catalogCourses]
+  );
+  useEffect(() => {
+    onCatalogCoursesChange?.(homeCourses);
+  }, [homeCourses, onCatalogCoursesChange]);
+  const primaryCourse = homeCourses[0] || null;
   const lessons = useMemo(() => sortLessons(primaryCourse?.videos || []), [primaryCourse?.videos]);
   const course = useMemo(
     () => primaryCourse ? { ...primaryCourse, videos: lessons } : null,
@@ -8045,20 +8973,10 @@ function HomeScreen({
   const resume = course ? getResumeInfo(course, courseProgress) : { index: 0, seconds: 0 };
   const resumeLesson = lessons[resume.index] || lessons[0] || null;
   const lessonCount = lessons.length || Number(course?.lessonCount || course?.videoCount || 0);
-  const hasFullMasterclass = lessons.length >= 35 && /ai\s*influencer/i.test(String(course?.title || ""));
-  const hasAiFoundationsCourse = lessons.length >= 10 && /ai\s*basic/i.test(String(course?.title || ""));
-  const homeContent = hasFullMasterclass
-    ? HOME_INFLUENCER_CONTENT
-    : hasAiFoundationsCourse
-      ? HOME_AI_FOUNDATIONS_CONTENT
-      : null;
+  const homeContent = getHomeContentForCourse(course, lessons);
 
   const topics = useMemo(
     () => buildLessonTopics(lessons, homeContent?.topicDefinitions),
-    [homeContent, lessons]
-  );
-  const recommendedLessons = useMemo(
-    () => homeContent ? resolveLessonNumbers(lessons, homeContent.recommendedLessonNumbers).slice(0, 6) : lessons.slice(0, 6),
     [homeContent, lessons]
   );
   const quickLearnItems = useMemo(
@@ -8102,72 +9020,151 @@ function HomeScreen({
   );
   const completedChallengeCount = challengeSteps.filter(step => isLessonComplete(step.lesson)).length;
   const latestLessons = useMemo(() => {
-    const withDates = lessons.filter(lesson => lesson.createdAt || lesson.publishedAt || lesson.releasedAt);
-    if (withDates.length) {
-      return [...withDates]
-        .sort((left, right) => new Date(right.createdAt || right.publishedAt || right.releasedAt).getTime() - new Date(left.createdAt || left.publishedAt || left.releasedAt).getTime())
-        .slice(0, 3);
-    }
-    return lessons.slice(-3).reverse();
-  }, [lessons]);
+    return sortLessonsByUploadTime(homeCourses.flatMap(item => (
+      (item.videos || []).map((lesson, index) => ({
+        ...lesson,
+        __homeCourse: item,
+        __homeKey: `${item._id || item.title || "course"}-${getVideoKey(lesson, index)}`,
+      }))
+    ))).slice(0, 3);
+  }, [homeCourses]);
+  const homeCourseSummaries = useMemo(
+    () => homeCourses.map(item => {
+      const itemLessons = sortLessons(item.videos || []);
+      const itemSavedProgress = courseProgress?.[item._id] || {};
+      const itemCompletedIds = new Set((itemSavedProgress.completedVideoIds || []).map(String));
+      const itemCompletedCount = itemLessons.reduce((count, lesson, index) => count + (itemCompletedIds.has(getVideoKey(lesson, index)) ? 1 : 0), 0);
+      const itemHasProgress = Boolean(itemSavedProgress.lastWatchedVideoId)
+        || Object.values(itemSavedProgress.videoProgress || {}).some(value =>
+          Number(value?.watchedSeconds || 0) > 0 || Number(value?.resumePosition || 0) > 0);
+      const itemProgressPercent = getCourseProgressPercent({ ...item, videos: itemLessons }, courseProgress);
+      const itemResume = getResumeInfo({ ...item, videos: itemLessons }, courseProgress);
+      const itemLessonCount = itemLessons.length || Number(item.lessonCount || item.videoCount || 0);
+      return {
+        course: { ...item, videos: itemLessons },
+        lessons: itemLessons,
+        lessonCount: itemLessonCount,
+        resume: itemResume,
+        resumeLesson: itemLessons[itemResume.index] || itemLessons[0] || null,
+        progressPercent: itemProgressPercent,
+        isStarted: itemCompletedIds.size > 0 || itemHasProgress || itemProgressPercent > 0,
+        isComplete: itemProgressPercent >= 100 || (itemLessons.length > 0 && itemCompletedCount === itemLessons.length),
+      };
+    }),
+    [courseProgress, homeCourses]
+  );
+  const continueSummaries = useMemo(
+    () => [...homeCourseSummaries].sort((left, right) => {
+      const leftActive = left.isStarted && !left.isComplete ? 1 : 0;
+      const rightActive = right.isStarted && !right.isComplete ? 1 : 0;
+      if (leftActive !== rightActive) return rightActive - leftActive;
+      const leftTime = new Date(courseProgress?.[left.course._id]?.updatedAt || 0).getTime() || 0;
+      const rightTime = new Date(courseProgress?.[right.course._id]?.updatedAt || 0).getTime() || 0;
+      if (leftTime !== rightTime) return rightTime - leftTime;
+      return right.lessonCount - left.lessonCount;
+    }).slice(0, 4),
+    [courseProgress, homeCourseSummaries]
+  );
+  const allLectureSummaries = useMemo(
+    () => homeCourseSummaries.filter(summary => summary.lessons.length),
+    [homeCourseSummaries]
+  );
+  const allRecommendedLessons = useMemo(
+    () => homeCourseSummaries.flatMap(summary => {
+      const summaryContent = getHomeContentForCourse(summary.course, summary.lessons);
+      const selected = summaryContent
+        ? resolveLessonNumbers(summary.lessons, summaryContent.recommendedLessonNumbers).slice(0, 3)
+        : summary.lessons.slice(0, 3);
+      return selected.map((lesson, index) => ({
+        key: `${summary.course._id || "course"}-${getVideoKey(lesson, index)}`,
+        course: summary.course,
+        lesson,
+        index,
+      }));
+    }).slice(0, 12),
+    [homeCourseSummaries]
+  );
+  const allTopics = useMemo(
+    () => homeCourseSummaries.flatMap((summary, index) => {
+      const summaryContent = getHomeContentForCourse(summary.course, summary.lessons);
+      const builtTopics = buildLessonTopics(summary.lessons, summaryContent?.topicDefinitions).slice(0, 2);
+      if (builtTopics.length) {
+        return builtTopics.map(topic => ({
+          ...topic,
+          key: `${summary.course._id || index}-${topic.key}`,
+          title: homeCourseSummaries.length > 1 ? `${summary.course.title}: ${topic.title}` : topic.title,
+          course: summary.course,
+        }));
+      }
+      return [{
+        key: `course-topic-${summary.course._id || index}`,
+        title: summary.course.title || `Course ${index + 1}`,
+        icon: "albums-outline",
+        color: HOME_PALETTE.gold,
+        lessons: summary.lessons,
+        course: summary.course,
+      }];
+    }).slice(0, 8),
+    [homeCourseSummaries]
+  );
+  const homeSearchReferences = useMemo(
+    () => buildCourseSearchReferences(homeCourses, {
+      onOpenCourse: targetCourse => {
+        if (!targetCourse) return;
+        onSelectCourse(targetCourse);
+      },
+      onHome: () => {},
+      onCourses: onGoToCourses,
+      onAI: onGoToAI,
+      onDownloads: onGoToDownloads,
+    }),
+    [homeCourses, onGoToAI, onGoToCourses, onGoToDownloads, onSelectCourse]
+  );
 
-  const lessonCardWidth = Math.min(174, Math.max(144, width * 0.42));
+  const lessonCardWidth = isTablet
+    ? Math.min(216, Math.max(176, width * 0.2))
+    : Math.min(174, Math.max(144, width * 0.42));
 
-  const requireAccess = useCallback(action => {
-    if (!hasAccess) {
-      setShowUpgrade(true);
+  const openLesson = useCallback((lesson, targetCourse = course) => {
+    if (!targetCourse || !lesson) return;
+    const targetLessons = sortLessons(targetCourse.videos || []);
+    const index = targetLessons.findIndex(item => getVideoKey(item) === getVideoKey(lesson));
+    if (index < 0) return;
+    const key = getVideoKey(lesson, index);
+    const targetProgress = courseProgress?.[targetCourse._id] || {};
+    const seconds = Math.floor(targetProgress.videoProgress?.[key]?.resumePosition ?? targetProgress.videoProgress?.[key]?.watchedSeconds ?? 0);
+    onResumeCourse(targetCourse, index, seconds);
+  }, [course, courseProgress, onResumeCourse]);
+
+  const openCollection = useCallback((title, collection, targetCourse = course) => {
+    if (!targetCourse || !collection?.length) return;
+    onOpenLessonCollection(targetCourse, {
+      title,
+      videoIds: collection.map((lesson, index) => getVideoKey(lesson, index)),
+    });
+  }, [course, onOpenLessonCollection]);
+
+  const continueCourse = useCallback((targetSummary = null) => {
+    const targetCourse = targetSummary?.course || course;
+    const targetLessons = targetSummary?.lessons || lessons;
+    if (!targetCourse) return;
+    if (!targetLessons.length) {
+      onSelectCourse(targetCourse);
       return;
     }
-    action();
-  }, [hasAccess]);
-
-  const openLesson = useCallback(lesson => {
-    if (!course || !lesson) return;
-    requireAccess(() => {
-      const index = lessons.findIndex(item => getVideoKey(item) === getVideoKey(lesson));
-      if (index < 0) return;
-      const key = getVideoKey(lesson, index);
-      const seconds = Math.floor(savedProgress.videoProgress?.[key]?.resumePosition ?? savedProgress.videoProgress?.[key]?.watchedSeconds ?? 0);
-      onResumeCourse(course, index, seconds);
-    });
-  }, [course, lessons, onResumeCourse, requireAccess, savedProgress.videoProgress]);
-
-  const openCollection = useCallback((title, collection) => {
-    if (!course || !collection?.length) return;
-    requireAccess(() => {
-      onOpenLessonCollection(course, {
-        title,
-        videoIds: collection.map((lesson, index) => getVideoKey(lesson, index)),
-      });
-    });
-  }, [course, onOpenLessonCollection, requireAccess]);
-
-  const continueCourse = useCallback(() => {
-    if (!course || !lessons.length) return;
-    requireAccess(() => onResumeCourse(course, isComplete ? 0 : resume.index, isComplete ? 0 : resume.seconds));
-  }, [course, isComplete, lessons.length, onResumeCourse, requireAccess, resume.index, resume.seconds]);
+    const targetComplete = typeof targetSummary?.isComplete === "boolean" ? targetSummary.isComplete : isComplete;
+    const targetResume = targetSummary?.resume || resume;
+    onResumeCourse(targetCourse, targetComplete ? 0 : targetResume.index, targetComplete ? 0 : targetResume.seconds);
+  }, [course, isComplete, lessons, onResumeCourse, onSelectCourse, resume]);
 
   return (
     <View style={homeStyles.root}>
-      <StatusBar barStyle="light-content" backgroundColor={HOME_PALETTE.background} />
-      <View style={[homeStyles.header, suppressHeader && homeStyles.headerActionsOnly]}>
-        {suppressHeader ? (
-          <View style={[homeStyles.headerInner, homeStyles.headerInnerActionsOnly]}>
-            <View style={homeStyles.headerActions}>
-              <TouchableOpacity style={homeStyles.headerButton} onPress={openNotifications} accessibilityRole="button" accessibilityLabel="Open notifications">
-                <Ionicons name="notifications-outline" size={20} color={HOME_PALETTE.text} />
-                {hasUnreadNotifications ? <View style={homeStyles.headerDot} /> : null}
-              </TouchableOpacity>
-              <TouchableOpacity style={homeStyles.headerFlagButton} onPress={onReportProblem} accessibilityRole="button" accessibilityLabel="Report a problem">
-                <Ionicons name="flag-outline" size={19} color="#FF5656" />
-              </TouchableOpacity>
-            </View>
-          </View>
-        ) : (
-        <SafeAreaView>
-          <View style={[homeStyles.headerInner, width <= 340 && homeStyles.headerInnerCompact]}>
+      <StatusBar barStyle={C.isDark ? "light-content" : "dark-content"} backgroundColor={HOME_PALETTE.background} />
+      <View style={homeStyles.header}>
+        <SafeAreaView edges={["top", "left", "right"]}>
+          <View style={[homeStyles.headerInner, isTablet && homeStyles.tabletFrame, width <= 340 && homeStyles.headerInnerCompact]}>
             <View style={homeStyles.brandRow}>
-              <SkillomateLogo size={width <= 340 ? "xs" : "sm"} mode="dark" />
+              <SkillomateLogo size={width <= 340 ? "xs" : "sm"} />
             </View>
             <View style={homeStyles.headerActions}>
               <TouchableOpacity style={homeStyles.headerButton} onPress={openNotifications} accessibilityRole="button" accessibilityLabel="Open notifications">
@@ -8185,20 +9182,21 @@ function HomeScreen({
                 hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
                 testID="home-profile-button"
               >
-                <AvatarImage avatarId={user.avatar || "a1"} size={40} style={{ borderRadius: 20 }} />
+                <AccountAvatar user={user} size={40} style={{ borderRadius: 20 }} />
               </TouchableOpacity>
             </View>
           </View>
         </SafeAreaView>
-        )}
       </View>
 
       <ScrollView
+        style={[homeStyles.scrollViewport, isTablet && homeStyles.tabletScrollViewport]}
+        contentInsetAdjustmentBehavior="never"
         showsVerticalScrollIndicator={false}
-        contentContainerStyle={homeStyles.scrollContent}
+        contentContainerStyle={[homeStyles.scrollContent, isTablet && homeStyles.tabletScrollContent]}
         scrollEventThrottle={16}
         keyboardShouldPersistTaps="handled"
-        overScrollMode="always"
+        overScrollMode="never"
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -8234,18 +9232,21 @@ function HomeScreen({
             />
 
             <View style={homeStyles.section}>
-              <HomeSectionHeader title="Continue Learning" onSeeAll={() => onSelectCourse(course)} />
-              {lessons.length ? (
-                <ContinueLearningCard
-                  course={course}
-                  lessonCount={lessonCount}
-                  resumeIndex={resume.index}
-                  progressPercent={progressPercent}
-                  isStarted={isStarted}
-                  isComplete={isComplete}
-                  lesson={resumeLesson}
-                  onPress={continueCourse}
-                />
+              <HomeSectionHeader title="Continue Learning" onSeeAll={onGoToCourses} />
+              {continueSummaries.length ? (
+                continueSummaries.map(summary => (
+                  <ContinueLearningCard
+                    key={summary.course._id || summary.course.title}
+                    course={summary.course}
+                    lessonCount={summary.lessonCount}
+                    resumeIndex={summary.resume.index}
+                    progressPercent={summary.progressPercent}
+                    isStarted={summary.isStarted}
+                    isComplete={summary.isComplete}
+                    lesson={summary.resumeLesson}
+                    onPress={() => continueCourse(summary)}
+                  />
+                ))
               ) : (
                 <View style={homeStyles.stateCard}>
                   <Ionicons name="hourglass-outline" size={30} color={HOME_PALETTE.gold} />
@@ -8255,17 +9256,20 @@ function HomeScreen({
               )}
             </View>
 
-            {recommendedLessons.length ? (
+            {allRecommendedLessons.length ? (
               <View style={homeStyles.section}>
-                <HomeSectionHeader title="Recommended Lessons" onSeeAll={() => onSelectCourse(course)} />
-                <LessonCarousel course={course} lessons={recommendedLessons} cardWidth={lessonCardWidth} onPressLesson={openLesson} />
+                <HomeSectionHeader title="Recommended Lessons" onSeeAll={onGoToCourses} />
+                <MixedLessonCarousel items={allRecommendedLessons} cardWidth={lessonCardWidth} onPressLesson={openLesson} />
               </View>
             ) : null}
 
-            {topics.length ? (
+            {allTopics.length ? (
               <View style={homeStyles.section}>
                 <HomeSectionHeader title="Learn by Topic" />
-                <TopicGrid topics={topics} onPressTopic={topic => openCollection(topic.title, topic.lessons)} />
+                <TopicGrid topics={allTopics} onPressTopic={topic => {
+                  if (topic.lessons?.length) openCollection(topic.title, topic.lessons, topic.course);
+                  else if (topic.course) requireAccess(() => onSelectCourse(topic.course));
+                }} />
               </View>
             ) : null}
 
@@ -8308,10 +9312,21 @@ function HomeScreen({
               </View>
             ) : null}
 
-            {lessons.length ? (
+            {allLectureSummaries.length ? (
               <View style={homeStyles.section}>
                 <HomeSectionHeader title="All Lectures" />
-                <LessonCarousel course={course} lessons={lessons} cardWidth={lessonCardWidth} onPressLesson={openLesson} />
+                {allLectureSummaries
+                  .map(summary => (
+                    <View key={`all-lectures-${summary.course._id || summary.course.title}`} style={{ marginBottom: 18 }}>
+                      <HomeSectionHeader title={summary.course.title || "Course Lectures"} onSeeAll={() => onSelectCourse(summary.course)} actionLabel="Open" />
+                      <LessonCarousel
+                        course={summary.course}
+                        lessons={summary.lessons}
+                        cardWidth={lessonCardWidth}
+                        onPressLesson={lesson => openLesson(lesson, summary.course)}
+                      />
+                    </View>
+                  ))}
               </View>
             ) : null}
           </>
@@ -8327,6 +9342,7 @@ function HomeScreen({
         onProfile={onGoToProfile}
         aiRobotId={aiRobotId}
         forceDark
+        searchReferences={homeSearchReferences}
       />
       <NotificationPreviewModal
         visible={showNotifications}
@@ -8349,197 +9365,80 @@ function HomeScreen({
   );
 }
 
-function CourseCatalogBackPreview({ selectedCourse, courseProgress = {}, restoreScrollOffset = 0 }) {
-  const cachedCourses = [
-    ...(peekCatalogCache(ALL_COURSES_CACHE_KEY)?.courses || []),
-    ...(peekCatalogCache(TOP_COURSES_CACHE_KEY)?.courses || []),
-    selectedCourse,
-    ...PRODUCTION_CATALOG_FALLBACK,
-  ];
-  const seen = new Set();
-  const courses = cachedCourses.filter(course => {
-    const id = String(course?._id || course?.id || "");
-    if (!id || seen.has(id)) return false;
-    seen.add(id);
-    return true;
-  });
-
-  return (
-    <View style={{ width: "100%", height: "100%", backgroundColor: C.white, overflow: "hidden" }}>
-      <SafeAreaView style={{ backgroundColor: C.white }}>
-        <View style={[s.pageHeader, s.pageHeaderLogoOnly]}>
-          <SkillomateLogo size="sm" />
-        </View>
-      </SafeAreaView>
-      <View style={s.searchBox}>
-        <Ionicons name="search-outline" size={18} color={C.textMuted} />
-        <Text style={{ flex: 1, color: C.textMuted, fontSize: 14 }}>Search courses here</Text>
-      </View>
-      <View style={{ flex: 1, overflow: "hidden" }}>
-        <View
-          style={{
-            paddingHorizontal: 16,
-            paddingTop: 12,
-            gap: 16,
-            transform: [{ translateY: -Math.max(0, Number(restoreScrollOffset) || 0) }],
-          }}
-        >
-          {courses.map((course, index) => {
-            const declaredCount = Number(course.lessonCount ?? course.videoCount);
-            const lessonCount = Number.isFinite(declaredCount)
-              ? declaredCount
-              : Array.isArray(course.videos) ? course.videos.length : 0;
-            const progressPct = getCourseProgressPercent(course, courseProgress);
-            return (
-              <View key={course._id || course.id || index} style={s.clCard}>
-                <View style={s.clThumb}>
-                  <View style={[StyleSheet.absoluteFill, { backgroundColor: C.primaryLight, alignItems: "center", justifyContent: "center" }]}>
-                    <Text style={{ color: C.primary, fontWeight: "900", fontSize: 64 }}>{course.title?.[0]?.toUpperCase()}</Text>
-                  </View>
-                  <CourseThumbnailImage course={course} />
-                </View>
-                <View style={s.clInfo}>
-                  <Text style={s.clTitle} numberOfLines={2}>{course.title}</Text>
-                  <View style={s.clMetaRow}>
-                    <Ionicons name="play-circle-outline" size={15} color={C.primary} />
-                    <Text style={s.clMetaText}>{lessonCount} {lessonCount === 1 ? "lesson" : "lessons"}</Text>
-                  </View>
-                  <View style={s.clProgressRow}>
-                    <Text style={s.clProgressLabel}>Progress</Text>
-                    <Text style={s.clProgressPct}>{progressPct}%</Text>
-                  </View>
-                  <View style={s.clProgressTrack}>
-                    <View style={[s.clProgressFill, { width: `${progressPct}%` }]} />
-                  </View>
-                </View>
-              </View>
-            );
-          })}
-        </View>
-      </View>
-    </View>
-  );
-}
-
-function CourseListSkeleton({ suppressHeader = false }) {
-  return (
-    <View style={{ flex: 1, backgroundColor: C.white }}>
-      <StatusBar barStyle={C.isDark ? "light-content" : "dark-content"} backgroundColor={C.white} />
-      {!suppressHeader && <SafeAreaView style={{ backgroundColor: C.white }}>
-        <View style={[s.pageHeader, s.pageHeaderLogoOnly]}>
-          <SkillomateLogo size="sm" />
-        </View>
-      </SafeAreaView>}
-      <View style={[s.searchBox, { opacity: 0.55 }]}>
-        <View style={{ width: 18, height: 18, borderRadius: 9, backgroundColor: C.border }} />
-        <View style={{ width: "52%", height: 14, borderRadius: 7, backgroundColor: C.border }} />
-      </View>
-      <View style={{ paddingHorizontal: 16, paddingTop: 12, gap: 16 }}>
-        {[0, 1, 2].map(index => (
-          <View key={index} style={[s.clCard, { opacity: 0.62 }]}>
-            <View style={[s.clThumb, { backgroundColor: C.primaryLight }]} />
-            <View style={[s.clInfo, { gap: 12 }]}>
-              <View style={{ width: index === 1 ? "58%" : "74%", height: 17, borderRadius: 8, backgroundColor: C.border }} />
-              <View style={{ width: "44%", height: 13, borderRadius: 7, backgroundColor: C.border }} />
-              <View style={{ width: "100%", height: 7, borderRadius: 4, backgroundColor: C.border }} />
-            </View>
-          </View>
-        ))}
-      </View>
-    </View>
-  );
-}
-
 // ── CourseListScreen ──────────────────────────────────────────────────────────
-function CourseListScreen({ onSelect, onCourseIntent, user, onGoToHome, onGoToCourses, onGoToAI, onGoToDownloads, onGoToProfile, onGoToSubscription, appleSubscription, onOpenTerms, onOpenPrivacy, wishlist = [], onToggleWishlist, courseProgress = {}, onRefreshProgress, aiRobotId, keepPreviewMounted = false, activeTab = "courses", restoreScrollOffset = 0, suppressHeader = false, showBottomNav = true }) {
+function CourseListScreen({ onSelect, user, session, onGoToHome, onGoToCourses, onGoToAI, onGoToDownloads, onGoToProfile, onGoToSubscription, appleSubscription, onOpenTerms, onOpenPrivacy, onReportProblem, wishlist = [], onToggleWishlist, courseProgress = {}, onRefreshProgress, aiRobotId, keepPreviewMounted = false, activeTab = "courses", onCatalogCoursesChange }) {
+  const { width } = useWindowDimensions();
+  const isTablet = width >= 768;
   const hasAccess = hasCourseAccess(user);
   const [showUpgrade, setShowUpgrade] = useState(false);
-  const initialCatalogRef = useRef(undefined);
-  if (initialCatalogRef.current === undefined) {
-    initialCatalogRef.current = peekCatalogCache(ALL_COURSES_CACHE_KEY) || null;
-  }
-  const [courses, setCourses] = useState(() => initialCatalogRef.current?.courses?.length
-    ? initialCatalogRef.current.courses
-    : PRODUCTION_CATALOG_FALLBACK);
-  const [loading, setLoading] = useState(false);
+  const [courses, setCourses] = useState(() => Array.isArray(courseListCache) ? courseListCache : []);
+  const [loading, setLoading] = useState(() => !Array.isArray(courseListCache));
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState(null);
+  const courseRequestRef = useRef(null);
   const [query, setQuery] = useState("");
   const [searchFocused, setSearchFocused] = useState(false);
-  const courseListRef = useRef(null);
-  const normalizedRestoreOffset = Math.max(0, Number(restoreScrollOffset) || 0);
-  const courseScrollOffsetRef = useRef(normalizedRestoreOffset);
-  const restoreCourseScrollAppliedRef = useRef(normalizedRestoreOffset === 0);
-  const courseListViewportHeightRef = useRef(0);
-  const courseListContentHeightRef = useRef(0);
-  const initialCourseContentOffset = useMemo(
-    () => ({ x: 0, y: normalizedRestoreOffset }),
-    [normalizedRestoreOffset]
-  );
-  const courseIntentRef = useRef(onCourseIntent);
-  const visibleCoursePrefetchTimerRef = useRef(null);
-  const visibleCourseViewabilityConfig = useRef({ itemVisiblePercentThreshold: 65, minimumViewTime: 250 }).current;
-  useEffect(() => { courseIntentRef.current = onCourseIntent; }, [onCourseIntent]);
-  useEffect(() => () => {
-    if (visibleCoursePrefetchTimerRef.current) clearTimeout(visibleCoursePrefetchTimerRef.current);
-  }, []);
-  const onVisibleCoursesChanged = useRef(({ viewableItems }) => {
-    if (visibleCoursePrefetchTimerRef.current) clearTimeout(visibleCoursePrefetchTimerRef.current);
-    const candidates = viewableItems
-      .filter(entry => entry.isViewable && entry.item?._id)
-      .slice(0, 2)
-      .map(entry => entry.item);
-    if (!candidates.length) return;
-    visibleCoursePrefetchTimerRef.current = setTimeout(() => {
-      candidates.forEach(course => courseIntentRef.current?.(course));
-    }, 420);
-  }).current;
+  const searchInputRef = useRef(null);
+  const [showNotifications, setShowNotifications] = useState(false);
+  const { notifications, notificationsLoading, hasUnreadNotifications, markNotificationsViewed } = useNotificationReadState({ session, user });
+  const openNotifications = useCallback(() => {
+    setShowNotifications(true);
+    markNotificationsViewed();
+  }, [markNotificationsViewed]);
 
   const loadCourses = useCallback(async (options = {}) => {
+    courseRequestRef.current?.abort();
+    const controller = new AbortController();
+    courseRequestRef.current = controller;
     const isRefresh = Boolean(options.refresh);
     if (isRefresh) setRefreshing(true);
-    else setLoading(true);
+    else {
+      setLoading(!Array.isArray(courseListCache));
+      if (Array.isArray(courseListCache)) setCourses(courseListCache);
+    }
     setError(null);
     try {
-      const data = await fetchCourseCatalog(ALL_COURSES_CACHE_KEY, "/api/courses?summary=1");
-      setCourses(DEV_UI_QA_ENABLED && data.length === 0 ? UI_QA_COURSES : data);
+      // Keep the deadline active through reading the response body, not just
+      // receiving headers. Abort superseded requests so late data cannot win.
+      const data = await fetchApiJson("/api/courses", null, controller.signal);
+      if (courseRequestRef.current !== controller) return;
+      if (!Array.isArray(data)) throw new Error("Invalid course response");
+      const nextCourses = DEV_UI_QA_ENABLED && (!Array.isArray(data) || data.length === 0)
+        ? UI_QA_COURSES
+        : data;
+      courseListCache = nextCourses;
+      setCourses(nextCourses);
     } catch (e) {
+      if (courseRequestRef.current !== controller || controller.signal.aborted) return;
       if (DEV_UI_QA_ENABLED) {
+        courseListCache = UI_QA_COURSES;
         setCourses(UI_QA_COURSES);
         return;
       }
-      setError(e.message);
+      setError(e?.name === "AbortError"
+        ? "Courses took too long to load. Please try again."
+        : "Courses could not be loaded. Check your connection and try again.");
     } finally {
-      setLoading(false);
-      setRefreshing(false);
+      if (courseRequestRef.current === controller) {
+        courseRequestRef.current = null;
+        setLoading(false);
+        setRefreshing(false);
+      }
     }
   }, []);
 
   useEffect(() => {
-    let active = true;
-    async function hydrateAndRefreshCourses() {
-      let hasCachedCourses = Boolean(initialCatalogRef.current?.courses?.length || PRODUCTION_CATALOG_FALLBACK.length);
-      const cached = initialCatalogRef.current || await readCatalogCache(AsyncStorage, ALL_COURSES_CACHE_KEY);
-      if (active && cached?.courses?.length) {
-        hasCachedCourses = true;
-        prefetchCourseThumbnails(cached.courses);
-        setCourses(cached.courses);
-        setLoading(false);
-      }
-      try {
-        const fresh = await fetchCourseCatalog(ALL_COURSES_CACHE_KEY, "/api/courses?summary=1");
-        if (!active) return;
-        setCourses(DEV_UI_QA_ENABLED && fresh.length === 0 ? UI_QA_COURSES : fresh);
-        setError(null);
-      } catch (loadError) {
-        if (active && !hasCachedCourses) setError(loadError.message);
-      } finally {
-        if (active) setLoading(false);
-      }
-    }
-    hydrateAndRefreshCourses();
-    return () => { active = false; };
-  }, []);
+    loadCourses();
+    return () => {
+      const request = courseRequestRef.current;
+      courseRequestRef.current = null;
+      request?.abort();
+    };
+  }, [loadCourses]);
+
+  useEffect(() => {
+    onCatalogCoursesChange?.(courses);
+  }, [courses, onCatalogCoursesChange]);
 
   useEffect(() => {
     onRefreshProgress?.();
@@ -8554,6 +9453,8 @@ function CourseListScreen({ onSelect, onCourseIntent, user, onGoToHome, onGoToCo
     if (Platform.OS !== "android") return undefined;
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
       if (searchFocused) {
+        searchInputRef.current?.blur?.();
+        setSearchFocused(false);
         Keyboard.dismiss();
         return true;
       }
@@ -8567,28 +9468,35 @@ function CourseListScreen({ onSelect, onCourseIntent, user, onGoToHome, onGoToCo
   }, [query, searchFocused]);
 
   const filtered = useMemo(() => {
-    const normalizedQuery = query.trim().toLowerCase();
+    const normalizedQuery = normalizeSearchText(query);
     if (!normalizedQuery) return courses;
-    return courses.filter(c => c.title?.toLowerCase().includes(normalizedQuery));
+    const searchTerms = normalizedQuery.split(/\s+/).filter(Boolean);
+    return courses.filter(course => matchesSearchQuery({ keywords: getCourseSearchText(course) }, searchTerms));
   }, [courses, query]);
-  const restoreCourseListScroll = useCallback((contentWidth, contentHeight) => {
-    if (restoreCourseScrollAppliedRef.current || normalizedRestoreOffset <= 0) return;
-    if (Number.isFinite(contentHeight)) courseListContentHeightRef.current = contentHeight;
-    const viewportHeight = courseListViewportHeightRef.current;
-    const measuredContentHeight = courseListContentHeightRef.current;
-    if (!viewportHeight || !measuredContentHeight) return;
-    const maxOffset = Math.max(0, measuredContentHeight - viewportHeight);
-    if (maxOffset + 96 < normalizedRestoreOffset) return;
-    restoreCourseScrollAppliedRef.current = true;
-    courseListRef.current?.scrollToOffset({
-      offset: Math.min(normalizedRestoreOffset, maxOffset),
-      animated: false,
-    });
-  }, [normalizedRestoreOffset]);
+  const courseListFrameWidth = isTablet ? Math.min(920, Math.max(320, width - 96)) : Math.max(288, width - 32);
+  const courseThumbHeight = Math.round(courseListFrameWidth * 9 / 16);
+  const openCourse = useCallback(course => {
+    if (course) onSelect(course);
+  }, [onSelect]);
+  const courseSearchReferences = useMemo(
+    () => buildCourseSearchReferences(courses, {
+      onOpenCourse: openCourse,
+      onHome: onGoToHome,
+      onCourses: onGoToCourses || (() => {}),
+      onAI: onGoToAI,
+      onDownloads: onGoToDownloads,
+    }),
+    [courses, onGoToAI, onGoToCourses, onGoToDownloads, onGoToHome, openCourse]
+  );
 
-  if (loading) return <CourseListSkeleton suppressHeader={suppressHeader} />;
+  if (loading) return (
+    <View style={{ flex: 1, backgroundColor: C.white }}>
+      <StatusBar barStyle={C.isDark ? "light-content" : "dark-content"} backgroundColor={C.white} />
+      <View style={s.centered}><ActivityIndicator size="large" color={C.primary} /></View>
+    </View>
+  );
 
-  if (error) return (
+  if (error && courses.length === 0) return (
     <View style={{ flex: 1, backgroundColor: C.white }}>
       <StatusBar barStyle={C.isDark ? "light-content" : "dark-content"} backgroundColor={C.white} />
       <View style={[s.centered, { paddingHorizontal: 24 }]}>
@@ -8596,27 +9504,47 @@ function CourseListScreen({ onSelect, onCourseIntent, user, onGoToHome, onGoToCo
           <Ionicons name="cloud-offline-outline" size={30} color={C.primary} />
         </View>
         <Text style={{ color: C.text, fontSize: 17, fontWeight: "800", textAlign: "center", marginBottom: 6 }}>Courses unavailable</Text>
-        <Text style={{ color: C.textSub, fontSize: 14, lineHeight: 20, textAlign: "center" }}>Failed to load: {error}</Text>
+        <Text style={{ color: C.textSub, fontSize: 14, lineHeight: 20, textAlign: "center" }} accessibilityRole="alert">{error}</Text>
         <TouchableOpacity style={[s.btn, s.btnFill, { marginTop: 18, minWidth: 140 }]} onPress={loadCourses} accessibilityRole="button" accessibilityLabel="Retry loading courses">
           <Text style={s.btnText}>Retry</Text>
         </TouchableOpacity>
       </View>
-      {showBottomNav ? <BottomNav active={activeTab} onHome={onGoToHome} onCourses={onGoToCourses || (() => {})} onAI={onGoToAI} onDownloads={onGoToDownloads} onProfile={onGoToProfile} aiRobotId={aiRobotId} /> : null}
+      <BottomNav active={activeTab} onHome={onGoToHome} onCourses={onGoToCourses || (() => {})} onAI={onGoToAI} onDownloads={onGoToDownloads} onProfile={onGoToProfile} aiRobotId={aiRobotId} />
     </View>
   );
 
   return (
     <View style={{ flex: 1, backgroundColor: C.white }}>
       <StatusBar barStyle={C.isDark ? "light-content" : "dark-content"} backgroundColor={C.white} />
-      {!suppressHeader && <SafeAreaView style={{ backgroundColor: C.white }}>
-        <View style={[s.pageHeader, s.pageHeaderLogoOnly]}>
-          <SkillomateLogo size="sm" />
+      <SafeAreaView edges={["top", "left", "right"]} style={{ backgroundColor: C.white }}>
+        <View style={[s.pageHeader, s.pageHeaderLogoOnly, { justifyContent: "space-between" }, isTablet && s.courseListTabletFrame]}>
+          <SkillomateLogo size="sm" onPress={onGoToHome} />
+          <View style={homeStyles.headerActions}>
+            <TouchableOpacity style={homeStyles.headerButton} onPress={openNotifications} accessibilityRole="button" accessibilityLabel="Open notifications">
+              <Ionicons name="notifications-outline" size={20} color={HOME_PALETTE.text} />
+              {hasUnreadNotifications ? <View style={homeStyles.headerDot} /> : null}
+            </TouchableOpacity>
+            <TouchableOpacity style={homeStyles.headerFlagButton} onPress={onReportProblem} accessibilityRole="button" accessibilityLabel="Report a problem">
+              <Ionicons name="flag-outline" size={19} color="#FF5656" />
+            </TouchableOpacity>
+            <TouchableOpacity
+              style={homeStyles.profileButton}
+              onPress={onGoToProfile}
+              accessibilityRole="button"
+              accessibilityLabel="Open profile"
+              hitSlop={{ top: 8, bottom: 8, left: 8, right: 8 }}
+              testID="courses-profile-button"
+            >
+              <AccountAvatar user={user} size={40} style={{ borderRadius: 20 }} />
+            </TouchableOpacity>
+          </View>
         </View>
-      </SafeAreaView>}
+      </SafeAreaView>
 
-      <View style={s.searchBox}>
+      <View style={[s.searchBox, isTablet && s.courseListTabletFrame, isTablet && s.courseListSearchTablet]}>
         <Ionicons name="search-outline" size={18} color={C.textMuted} />
         <TextInput
+          ref={searchInputRef}
           placeholder="Search courses here"
           placeholderTextColor={C.textMuted}
           style={s.searchInput}
@@ -8639,12 +9567,13 @@ function CourseListScreen({ onSelect, onCourseIntent, user, onGoToHome, onGoToCo
         )}
       </View>
 
-      <View style={{ flex: 1 }}>
-        <FlatList
-        ref={courseListRef}
+<FlatList
+        style={isTablet && s.courseListViewportTablet}
+        contentInsetAdjustmentBehavior="never"
+        overScrollMode="never"
         data={filtered}
         keyExtractor={item => item._id}
-        contentContainerStyle={{ paddingHorizontal: 16, paddingTop: 12, gap: 16, paddingBottom: 100 }}
+        contentContainerStyle={[s.courseListContent, isTablet && s.courseListTabletContent]}
         refreshControl={
           <RefreshControl
             refreshing={refreshing}
@@ -8661,36 +9590,20 @@ function CourseListScreen({ onSelect, onCourseIntent, user, onGoToHome, onGoToCo
         removeClippedSubviews={keepPreviewMounted ? false : ANDROID_CLIPPED_SUBVIEWS}
         keyboardShouldPersistTaps="handled"
         scrollEventThrottle={16}
-        contentOffset={initialCourseContentOffset}
-        onContentSizeChange={restoreCourseListScroll}
-        onLayout={event => {
-          courseListViewportHeightRef.current = event.nativeEvent.layout.height;
-          restoreCourseListScroll(undefined, courseListContentHeightRef.current);
-        }}
-        onScroll={event => {
-          courseScrollOffsetRef.current = Math.max(0, event.nativeEvent.contentOffset.y);
-        }}
-        onViewableItemsChanged={onVisibleCoursesChanged}
-        viewabilityConfig={visibleCourseViewabilityConfig}
-        ListEmptyComponent={(
-          <View style={[s.centered, { minHeight: 320, paddingHorizontal: 24 }]}>
-            <Ionicons name="cloud-download-outline" size={32} color={C.primary} />
-            <Text style={{ color: C.text, fontSize: 17, fontWeight: "800", textAlign: "center", marginTop: 12 }}>
-              Courses are refreshing
-            </Text>
-            <Text style={{ color: C.textSub, fontSize: 14, lineHeight: 20, textAlign: "center", marginTop: 6 }}>
-              Pull down or tap below to request the latest catalogue.
-            </Text>
+        ListHeaderComponent={error ? (
+          <View style={[s.courseDescriptionCard, { marginBottom: 16 }]} accessibilityRole="alert">
+            <Text style={s.courseDescriptionTitle}>Could not refresh courses</Text>
+            <Text style={s.courseDescriptionText}>{error} Previously loaded courses are shown below.</Text>
             <TouchableOpacity
-              style={[s.btn, s.btnFill, { marginTop: 16, minWidth: 140 }]}
-              onPress={loadCourses}
+              onPress={refreshCourses}
+              style={[s.btn, s.btnFill, { marginTop: 12 }]}
               accessibilityRole="button"
-              accessibilityLabel="Reload course catalogue"
+              accessibilityLabel="Retry refreshing courses"
             >
-              <Text style={s.btnText}>Reload Courses</Text>
+              <Text style={s.btnText}>Retry</Text>
             </TouchableOpacity>
           </View>
-        )}
+        ) : null}
         renderItem={({ item }) => {
           const declaredCount = Number(item.lessonCount ?? item.videoCount);
           const lessonCount = Number.isFinite(declaredCount)
@@ -8702,19 +9615,17 @@ function CourseListScreen({ onSelect, onCourseIntent, user, onGoToHome, onGoToCo
           const isWishlisted = wishlist.includes(item._id);
           const progressPct = getCourseProgressPercent(item, courseProgress);
           return (
-            <TouchableOpacity
+            <MotionPressable
               style={s.clCard}
-              activeOpacity={0.93}
+              pressScale={0.99}
+              pressOpacity={0.92}
+              android_ripple={{ color: C.isDark ? "rgba(231,188,104,0.1)" : "rgba(197,139,42,0.1)", borderless: false }}
               accessibilityRole="button"
               accessibilityLabel={`${item.title}. ${lessonCount} ${lessonCount === 1 ? "lesson" : "lessons"}. ${progressPct}% complete`}
-              onPressIn={() => onCourseIntent?.(item)}
-              onPress={() => {
-                if (!hasAccess) { setShowUpgrade(true); return; }
-                onSelect(item, courseScrollOffsetRef.current);
-              }}
+              onPress={() => openCourse(item)}
             >
               {/* Thumbnail */}
-              <View style={s.clThumb}>
+              <View style={[s.clThumb, isTablet && { height: courseThumbHeight }]}>
                 <View style={[StyleSheet.absoluteFill, { backgroundColor: C.primaryLight, alignItems: "center", justifyContent: "center" }]}>
                   <Text style={{ color: C.primary, fontWeight: "900", fontSize: 64 }}>{item.title?.[0]?.toUpperCase()}</Text>
                 </View>
@@ -8767,7 +9678,7 @@ function CourseListScreen({ onSelect, onCourseIntent, user, onGoToHome, onGoToCo
                   <View style={[s.clProgressFill, { width: `${progressPct}%` }]} />
                 </View>
               </View>
-            </TouchableOpacity>
+            </MotionPressable>
           );
         }}
         ListEmptyComponent={
@@ -8789,10 +9700,9 @@ function CourseListScreen({ onSelect, onCourseIntent, user, onGoToHome, onGoToCo
             </TouchableOpacity>
           </View>
         }
-        />
-      </View>
+      />
 
-      {showBottomNav ? <BottomNav active={activeTab} onHome={onGoToHome} onCourses={onGoToCourses || (() => {})} onAI={onGoToAI} onDownloads={onGoToDownloads} onProfile={onGoToProfile} aiRobotId={aiRobotId} /> : null}
+      <BottomNav active={activeTab} onHome={onGoToHome} onCourses={onGoToCourses || (() => {})} onAI={onGoToAI} onDownloads={onGoToDownloads} onProfile={onGoToProfile} aiRobotId={aiRobotId} searchReferences={courseSearchReferences} />
       <UpgradeModal
         visible={showUpgrade && !hasAccess}
         onClose={() => setShowUpgrade(false)}
@@ -8801,42 +9711,53 @@ function CourseListScreen({ onSelect, onCourseIntent, user, onGoToHome, onGoToCo
         onOpenTerms={onOpenTerms}
         onOpenPrivacy={onOpenPrivacy}
       />
+      <NotificationPreviewModal
+        visible={showNotifications}
+        items={notifications}
+        loading={notificationsLoading}
+        onClose={() => setShowNotifications(false)}
+        onOpenCourses={onGoToCourses}
+        onOpenAI={onGoToAI}
+        onOpenSubscription={onGoToSubscription}
+      />
     </View>
   );
 }
 
 // ── WishlistScreen ────────────────────────────────────────────────────────────
-function WishlistScreen({ wishlist, onToggleWishlist, onSelect, onCourseIntent, onBack, user, onGoToSubscription, appleSubscription, onOpenTerms, onOpenPrivacy }) {
+function WishlistScreen({ wishlist, onToggleWishlist, onSelect, onBack, user, onGoToSubscription, appleSubscription, onOpenTerms, onOpenPrivacy }) {
+  const { width } = useWindowDimensions();
+  const isTablet = width >= 768;
   const hasAccess = hasCourseAccess(user);
   const [showUpgrade, setShowUpgrade] = useState(false);
   const [courses, setCourses] = useState([]);
   const [loading, setLoading] = useState(true);
+  const [wishlistError, setWishlistError] = useState("");
+  const [wishlistAttempt, setWishlistAttempt] = useState(0);
 
   useEffect(() => {
+    const controller = new AbortController();
+    let cancelled = false;
+    setWishlistError("");
     if (wishlist.length === 0) { setCourses([]); setLoading(false); return; }
-    let active = true;
-    async function hydrateWishlist() {
-      const cached = await readCatalogCache(AsyncStorage, ALL_COURSES_CACHE_KEY);
-      if (active && cached?.courses) {
-        const cachedWishlist = cached.courses.filter(course => wishlist.includes(course._id));
-        prefetchCourseThumbnails(cachedWishlist);
-        setCourses(cachedWishlist);
-        setLoading(false);
-      }
-      try {
-        const catalog = await fetchCourseCatalog(ALL_COURSES_CACHE_KEY, "/api/courses?summary=1");
-        if (!active) return;
-        const next = catalog.filter(course => wishlist.includes(course._id));
-        setCourses(next.length || !DEV_UI_QA_ENABLED ? next : UI_QA_COURSES.filter(course => wishlist.includes(course._id)));
-      } catch (_) {
-        if (active && DEV_UI_QA_ENABLED) setCourses(UI_QA_COURSES.filter(course => wishlist.includes(course._id)));
-      } finally {
-        if (active) setLoading(false);
-      }
-    }
-    hydrateWishlist();
-    return () => { active = false; };
-  }, [wishlist.join("|")]);
+    setLoading(true);
+    fetchApiJson("/api/courses", null, controller.signal)
+      .then(d => {
+        if (cancelled) return;
+        if (!Array.isArray(d)) throw new Error("Invalid course response");
+        const next = d.filter(c => wishlist.includes(c._id));
+        setCourses(next.length || !DEV_UI_QA_ENABLED ? next : UI_QA_COURSES.filter(c => wishlist.includes(c._id)));
+      })
+      .catch(error => {
+        if (cancelled) return;
+        if (DEV_UI_QA_ENABLED) setCourses(UI_QA_COURSES.filter(c => wishlist.includes(c._id)));
+        else setWishlistError(error?.name === "AbortError"
+          ? "Your saved courses took too long to load. Please try again."
+          : "Your saved courses could not be loaded. Check your connection and try again.");
+      })
+      .finally(() => { if (!cancelled) setLoading(false); });
+    return () => { cancelled = true; controller.abort(); };
+  }, [wishlist.join("|"), wishlistAttempt, user?._id, user?.sessionId]);
   const removeFromWishlist = useCallback((courseId) => {
     setCourses(prev => prev.filter(course => course._id !== courseId));
     onToggleWishlist?.(courseId);
@@ -8845,8 +9766,8 @@ function WishlistScreen({ wishlist, onToggleWishlist, onSelect, onCourseIntent, 
   return (
     <View style={{ flex: 1, backgroundColor: C.white }}>
       <StatusBar barStyle={C.isDark ? "light-content" : "dark-content"} backgroundColor={C.white} />
-      <SafeAreaView style={{ backgroundColor: C.white }}>
-        <View style={s.pageHeader}>
+      <SafeAreaView edges={["top", "left", "right"]} style={{ backgroundColor: C.white }}>
+        <View style={[s.pageHeader, isTablet && s.tabletContentFrame]}>
           <TouchableOpacity onPress={onBack} style={s.iconBtn}
             hitSlop={{ top: 12, bottom: 12, left: 12, right: 12 }}
             accessibilityRole="button"
@@ -8859,32 +9780,38 @@ function WishlistScreen({ wishlist, onToggleWishlist, onSelect, onCourseIntent, 
       </SafeAreaView>
 
       {loading ? (
-        <View style={s.centered}><ActivityIndicator size="large" color={C.primary} /></View>
+        <View style={[s.centered, isTablet && s.tabletContentFrame]}><ActivityIndicator size="large" color={C.primary} /></View>
+      ) : wishlistError ? (
+        <View style={[s.centered, isTablet && s.tabletContentFrame]}>
+          <Text accessibilityLiveRegion="polite" style={{ color: C.textSub, fontSize: 15, textAlign: "center", marginHorizontal: 24, marginBottom: 16 }}>{wishlistError}</Text>
+          <PrimaryBtn title="Retry" onPress={() => setWishlistAttempt(value => value + 1)}
+            style={{ minWidth: 120 }} />
+        </View>
       ) : courses.length === 0 ? (
-        <View style={s.centered}>
+        <View style={[s.centered, isTablet && s.tabletContentFrame]}>
           <Ionicons name="heart-outline" size={52} color={C.textMuted} />
-          <Text style={{ color: C.textSub, fontSize: 16, fontWeight: "600", marginTop: 14 }}>No saved courses</Text>
-          <Text style={{ color: C.textMuted, fontSize: 13, marginTop: 6 }}>Tap ♡ on any course to save it here</Text>
+          <Text style={{ color: C.textSub, fontSize: 16, fontWeight: "600", marginTop: 14 }}>{wishlist.length ? "Saved courses are unavailable" : "No saved courses"}</Text>
+          <Text style={{ color: C.textMuted, fontSize: 13, marginTop: 6 }}>{wishlist.length ? "These courses may no longer be available." : "Tap ♡ on any course to save it here"}</Text>
         </View>
       ) : (
         <FlatList
+          key={isTablet ? "tablet-wishlist" : "phone-wishlist"}
           data={courses}
           keyExtractor={item => item._id}
           numColumns={2}
           columnWrapperStyle={{ gap: 12 }}
-          contentContainerStyle={{ padding: 16, gap: 12, paddingBottom: 40 }}
+          contentContainerStyle={[{ padding: 16, gap: 12, paddingBottom: 40 }, isTablet && s.tabletListContent]}
           initialNumToRender={6}
           maxToRenderPerBatch={6}
           windowSize={7}
           updateCellsBatchingPeriod={40}
-          removeClippedSubviews={false}
+          removeClippedSubviews={ANDROID_CLIPPED_SUBVIEWS}
           keyboardShouldPersistTaps="handled"
           scrollEventThrottle={16}
           renderItem={({ item }) => (
             <View style={{ flex: 1, position: "relative" }}>
               <TouchableOpacity
                 style={[s.courseListCard, { flex: 1 }]}
-                onPressIn={() => onCourseIntent?.(item)}
                 onPress={() => {
                   if (!hasAccess) { setShowUpgrade(true); return; }
                   onSelect(item);
@@ -9019,7 +9946,7 @@ function CertificateCard({ cert, style, showDownload }) {
         <Text style={{ fontSize: 11, color: C.textMuted }}>ID: {cert.certificateId}</Text>
       </View>
       <View style={{ marginTop: 16, borderTopWidth: 1, borderTopColor: C.border, paddingTop: 10, alignItems: "center" }}>
-        <Text style={{ fontSize: 12, fontWeight: "700", color: C.primary }}>Skillomate</Text>
+        <SkillomateLogo size="xs" mode={C.isDark ? "dark" : "light"} style={{ alignSelf: "center" }} />
         <Text style={{ fontSize: 10, color: C.textMuted }}>Learn · Grow · Succeed</Text>
       </View>
       {showDownload && (
@@ -9072,12 +9999,14 @@ function CertificateModal({ cert, onClose }) {
 }
 
 function CertificatesScreen({ certificates, onBack }) {
+  const { width } = useWindowDimensions();
+  const isTablet = width >= 768;
   return (
     <View style={{ flex: 1, backgroundColor: C.bg }}>
       <StatusBar barStyle={C.isDark ? "light-content" : "dark-content"} backgroundColor={C.white} />
       <View style={[s.homeTopBar, { paddingBottom: 12, backgroundColor: C.white }]}>
-        <SafeAreaView style={{ backgroundColor: C.white }}>
-          <View style={s.homeTopBarInner}>
+        <SafeAreaView edges={["top", "left", "right"]} style={{ backgroundColor: C.white }}>
+          <View style={[s.homeTopBarInner, isTablet && s.tabletContentFrame]}>
             <TouchableOpacity onPress={onBack} style={s.iconBtn} accessibilityRole="button" accessibilityLabel="Back to profile">
               <Ionicons name="arrow-back" size={22} color={C.text} />
             </TouchableOpacity>
@@ -9089,7 +10018,7 @@ function CertificatesScreen({ certificates, onBack }) {
         </SafeAreaView>
       </View>
       {certificates.length === 0 ? (
-        <View style={s.centered}>
+        <View style={[s.centered, isTablet && s.tabletContentFrame]}>
           <View style={{ width: 72, height: 72, borderRadius: 36, backgroundColor: C.primaryLight, alignItems: "center", justifyContent: "center", marginBottom: 16 }}>
             <Ionicons name="ribbon-outline" size={34} color={C.primary} />
           </View>
@@ -9099,7 +10028,7 @@ function CertificatesScreen({ certificates, onBack }) {
           </Text>
         </View>
       ) : (
-        <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
+        <ScrollView contentContainerStyle={[{ padding: 16, paddingBottom: 40 }, isTablet && s.tabletListContent]}>
           <Text style={{ fontSize: 13, color: C.textSub, marginBottom: 16 }}>{certificates.length} certificate{certificates.length !== 1 ? "s" : ""} earned</Text>
           {certificates.map((cert, i) => (
             <CertificateCard key={cert.certificateId || i} cert={cert} style={{ marginBottom: 20 }} showDownload />
@@ -9111,12 +10040,14 @@ function CertificatesScreen({ certificates, onBack }) {
 }
 
 function InfoPageScreen({ page, onBack }) {
+  const { width } = useWindowDimensions();
+  const isTablet = width >= 768;
   return (
     <View style={{ flex: 1, backgroundColor: C.bg }}>
       <StatusBar barStyle={C.isDark ? "light-content" : "dark-content"} backgroundColor={C.white} />
       <View style={[s.homeTopBar, { paddingBottom: 12, backgroundColor: C.white }]}>
-        <SafeAreaView style={{ backgroundColor: C.white }}>
-          <View style={s.homeTopBarInner}>
+        <SafeAreaView edges={["top", "left", "right"]} style={{ backgroundColor: C.white }}>
+          <View style={[s.homeTopBarInner, isTablet && s.tabletContentFrame]}>
             <TouchableOpacity onPress={onBack} style={s.iconBtn} accessibilityRole="button" accessibilityLabel="Back to profile">
               <Ionicons name="arrow-back" size={22} color={C.text} />
             </TouchableOpacity>
@@ -9128,7 +10059,7 @@ function InfoPageScreen({ page, onBack }) {
         </SafeAreaView>
       </View>
 
-      <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }} showsVerticalScrollIndicator={false}>
+      <ScrollView contentContainerStyle={[{ padding: 16, paddingBottom: 40 }, isTablet && s.tabletListContent]} showsVerticalScrollIndicator={false}>
         <View style={s.infoHeroCard}>
           <View style={s.infoHeroIcon}>
             <Ionicons name={page.icon} size={30} color={C.primary} />
@@ -9168,7 +10099,9 @@ function InfoPageScreen({ page, onBack }) {
   );
 }
 
-function SubscriptionDetailsScreen({ user, onBack, session, appleSubscription, onOpenTerms, onOpenPrivacy }) {
+function SubscriptionDetailsScreen({ user, onBack, session, appleSubscription, onOpenTerms, onOpenPrivacy, onSubscriptionLoaded }) {
+  const { width } = useWindowDimensions();
+  const isTablet = width >= 768;
   const [loading, setLoading] = useState(true);
   const [subData, setSubData] = useState(null);
   const [error, setError] = useState(null);
@@ -9177,25 +10110,39 @@ function SubscriptionDetailsScreen({ user, onBack, session, appleSubscription, o
     setLoading(true);
     setError(null);
     session.requestJson(`/api/user/${user._id}/subscription`)
-      .then(data => { setSubData(data); setLoading(false); })
+      .then(data => {
+        setSubData(data);
+        onSubscriptionLoaded?.(data, user._id, user.sessionId);
+        setLoading(false);
+      })
       .catch(() => { setError("Failed to load subscription details."); setLoading(false); });
-  }, [session, user._id]);
+  }, [session, user._id, user.sessionId, onSubscriptionLoaded]);
 
   useEffect(() => {
     loadSubscription();
   }, [loadSubscription, appleSubscription.entitlement?.entitlementState, appleSubscription.entitlement?.expiresAt]);
 
-  const isActive = subData
-    ? subData.entitlementActive === true
-    : hasActivePremiumEntitlement(user);
+  const currentPlan = subscriptionPresentation(subData || user);
+  const isActive = currentPlan.active;
   const isIOS = Platform.OS === "ios";
-  const storeName = isIOS ? "App Store" : "Google Play";
+  const storeName = appleSubscription?.isMock ? "Test payment" : isIOS ? "App Store" : "Google Play";
+  const entitlementSource = subData?.entitlementSource || user?.entitlementSource || "none";
+  const sourceLabel = subscriptionSourceLabel(entitlementSource) || {
+    apple: "App Store",
+    google_play: "Google Play",
+    legacy: "Skillomate web billing",
+    razorpay: "Skillomate web billing",
+    phonepe: "Skillomate web billing",
+    admin: "Skillomate",
+    razorpay_grace: "Skillomate web billing",
+  }[entitlementSource] || "Skillomate";
   const purchaseReady = appleSubscription.purchaseReady ?? Boolean(
     appleSubscription.product && appleSubscription.entitlement?.appAccountToken
   );
-  const managementUrl = isIOS
-    ? APPLE_SUBSCRIPTION_MANAGEMENT_URL
-    : appleSubscription.managementUrl;
+  const currentStoreOwnsEntitlement = entitlementSource === (isIOS ? "apple" : "google_play");
+  const managementUrl = currentStoreOwnsEntitlement
+    ? (isIOS ? APPLE_SUBSCRIPTION_MANAGEMENT_URL : appleSubscription.managementUrl)
+    : null;
   const priceCopy = appleSubscriptionPriceCopy(appleSubscription);
 
   function formatDate(dateStr) {
@@ -9214,8 +10161,8 @@ function SubscriptionDetailsScreen({ user, onBack, session, appleSubscription, o
     <View style={{ flex: 1, backgroundColor: C.bg }}>
       <StatusBar barStyle={C.isDark ? "light-content" : "dark-content"} backgroundColor={C.white} />
       <View style={[s.homeTopBar, { paddingBottom: 12, backgroundColor: C.white }]}>
-        <SafeAreaView style={{ backgroundColor: C.white }}>
-          <View style={s.homeTopBarInner}>
+        <SafeAreaView edges={["top", "left", "right"]} style={{ backgroundColor: C.white }}>
+          <View style={[s.homeTopBarInner, isTablet && s.tabletContentFrame]}>
             <TouchableOpacity onPress={onBack} style={s.iconBtn} accessibilityRole="button" accessibilityLabel="Back to profile">
               <Ionicons name="arrow-back" size={22} color={C.text} />
             </TouchableOpacity>
@@ -9228,11 +10175,11 @@ function SubscriptionDetailsScreen({ user, onBack, session, appleSubscription, o
       </View>
 
       {loading ? (
-        <View style={s.centered}>
+        <View style={[s.centered, isTablet && s.tabletContentFrame]}>
           <ActivityIndicator size="large" color={C.primary} />
         </View>
       ) : error ? (
-        <View style={[s.centered, { paddingHorizontal: 24 }]}>
+        <View style={[s.centered, { paddingHorizontal: 24 }, isTablet && s.tabletContentFrame]}>
           <View style={{ width: 64, height: 64, borderRadius: 32, backgroundColor: C.primaryLight, alignItems: "center", justifyContent: "center", marginBottom: 14 }}>
             <Ionicons name="receipt-outline" size={30} color={C.primary} />
           </View>
@@ -9243,7 +10190,7 @@ function SubscriptionDetailsScreen({ user, onBack, session, appleSubscription, o
           </TouchableOpacity>
         </View>
       ) : (
-        <ScrollView contentContainerStyle={{ padding: 16, paddingBottom: 40 }}>
+        <ScrollView contentContainerStyle={[{ padding: 16, paddingBottom: 40 }, isTablet && s.tabletListContent]}>
 
           {/* Current plan card */}
           <View style={[s.profileInfoCard, { marginBottom: 16 }]}>
@@ -9253,10 +10200,10 @@ function SubscriptionDetailsScreen({ user, onBack, session, appleSubscription, o
                 <Ionicons name={isActive ? "shield-checkmark" : "shield-outline"} size={24} color={isActive ? C.primary : C.textMuted} />
               </View>
               <View style={{ flex: 1 }}>
-                <Text style={{ fontSize: 18, fontWeight: "800", color: C.text }}>{planLabel(subData?.subscriptionStatus)}</Text>
+                <Text style={{ fontSize: 18, fontWeight: "800", color: C.text }}>{currentPlan.planLabel}</Text>
                 <View style={[s.subBadge, { alignSelf: "flex-start", marginTop: 4, backgroundColor: isActive ? C.primaryLight : C.lightGray }]}>
                   <Text style={{ color: isActive ? C.primary : C.textMuted, fontWeight: "600", fontSize: 11 }}>
-                    {isActive ? "ACTIVE" : "INACTIVE"}
+                    {currentPlan.badgeLabel}
                   </Text>
                 </View>
               </View>
@@ -9269,15 +10216,16 @@ function SubscriptionDetailsScreen({ user, onBack, session, appleSubscription, o
                 <Ionicons name="calendar-outline" size={16} color={C.primary} />
               </View>
               <View style={{ flex: 1 }}>
-                <Text style={s.profileInfoLabel}>Valid Until</Text>
+                <Text style={s.profileInfoLabel}>{currentPlan.expiryLabel}</Text>
                 <Text style={s.profileInfoValue}>
-                  {subData?.subscriptionExpiry ? formatDate(subData.subscriptionExpiry) : (isActive ? "Lifetime / Manual" : "—")}
+                  {currentPlan.expiresAt ? formatDate(currentPlan.expiresAt) : currentPlan.missingExpiryLabel}
                 </Text>
+                {isActive ? <Text style={s.profileInfoLabel}>Billed through {sourceLabel}</Text> : null}
               </View>
             </View>
 
-            {isActive && Boolean(subData?.subscriptionExpiry) && (() => {
-              const daysLeft = Math.ceil((new Date(subData.subscriptionExpiry) - new Date()) / (1000 * 60 * 60 * 24));
+            {currentPlan.daysRemaining > 0 && (() => {
+              const daysLeft = currentPlan.daysRemaining;
               return daysLeft > 0 ? (
                 <View style={[s.profileInfoRow, { marginTop: 4 }]}>
                   <View style={s.profileInfoIcon}>
@@ -9294,7 +10242,9 @@ function SubscriptionDetailsScreen({ user, onBack, session, appleSubscription, o
             {!isActive && (
               <View style={s.iosMembershipPanel}>
                 <Text style={s.iosMembershipText}>
-                  {isIOS
+                  {appleSubscription?.isMock
+                    ? "TEST PAYMENT · Preview success, cancellation, and failure without Google Play. This does not charge money or unlock premium access."
+                    : isIOS
                     ? "Unlock all protected Skillomate courses, downloads, progress, certificates, and Nex AI course assistance. Payment is charged to your Apple ID. The monthly subscription renews automatically until cancelled in Apple ID settings."
                     : "Unlock all protected Skillomate courses, downloads, progress, certificates, and Nex AI course assistance. Payment is charged to your Google Play account. The monthly subscription renews automatically until cancelled in Google Play."
                   }
@@ -9360,7 +10310,7 @@ function SubscriptionDetailsScreen({ user, onBack, session, appleSubscription, o
               accessibilityLabel={`Restore ${storeName} purchases`}
             >
               <Ionicons name="refresh" size={17} color={C.primary} />
-              <Text style={[s.btnText, { color: C.primary }]}>Restore Purchases</Text>
+              <Text style={[s.btnText, { color: C.primary }]}>{appleSubscription?.isMock ? "Test Restore" : "Restore Purchases"}</Text>
             </TouchableOpacity>
             <TouchableOpacity
               onPress={() => Promise.all([loadSubscription(), appleSubscription.refresh().catch(() => null)])}
@@ -9610,22 +10560,115 @@ function DeleteAccountModal({ visible, user, onClose, onDeleteAccount }) {
   );
 }
 
-function ProfileScreen({ user, session, onLogout, onDeleteAccount, onGoToHome, onGoToCourses, onGoToAI, onGoToDownloads, wishlistCount, onGoToWishlist, onGoToCertificates, certificatesCount, onAvatarChange, aiRobotId, onGoToSubscription, onOpenLegal, refreshing = false, onRefresh }) {
-  const isActive = hasActivePremiumEntitlement(user);
+function ProfileScreen({ user, session, onLogout, onDeleteAccount, onGoToHome, onGoToCourses, onGoToAI, onGoToDownloads, wishlistCount, onGoToWishlist, onGoToCertificates, certificatesCount, onAvatarChange, onProfileChange, aiRobotId, onGoToSubscription, onOpenLegal, themeMode = "dark", resolvedThemeMode = "dark", onThemeChange, refreshing = false, onRefresh, searchReferences = null }) {
+  const [learningStats, setLearningStats] = useState(null);
+  const [learningStatsError, setLearningStatsError] = useState(false);
+  useEffect(() => {
+    if (refreshing) return;
+    let cancelled = false;
+    setLearningStats(null);
+    setLearningStatsError(false);
+    session.requestJson(`/api/user/${encodeURIComponent(user._id)}/learning-stats`)
+      .then(data => {
+        if (!Number.isInteger(data?.daysLearning) || data.daysLearning < 0
+          || !Number.isInteger(data?.coursesDone) || data.coursesDone < 0) throw new Error("Invalid learning statistics");
+        if (!cancelled) setLearningStats(data);
+      })
+      .catch(() => { if (!cancelled) setLearningStatsError(true); });
+    return () => { cancelled = true; };
+  }, [session, user._id, user.sessionId, refreshing]);
+  const statisticValue = key => learningStats ? String(learningStats[key]) : learningStatsError ? "N/A" : "Loading…";
+  const { width, height: windowHeight } = useWindowDimensions();
+  const isTablet = width >= 768;
+  const currentPlan = subscriptionPresentation(user);
+  const isActive = currentPlan.active;
   const memberSince = user?._id
     ? new Date(parseInt(user._id.substring(0, 8), 16) * 1000).toLocaleDateString("en-IN", { month: "short", year: "numeric" })
     : null;
+  const activeThemeMode = normalizeThemeMode(themeMode);
+  const resolvedThemeLabel = resolvedThemeMode === "light" ? "Light" : "Dark";
   const [showAvatarPicker, setShowAvatarPicker] = useState(false);
+  const [showPersonalDetails, setShowPersonalDetails] = useState(false);
   const [showDeleteAccount, setShowDeleteAccount] = useState(false);
   const [tempAvatar, setTempAvatar] = useState(user.avatar || "a1");
+  const [tempFullName, setTempFullName] = useState(user.fullName || "");
+  const [detailFullName, setDetailFullName] = useState(user.fullName || "");
+  const [detailEmail, setDetailEmail] = useState(user.email || "");
+  const [detailGender, setDetailGender] = useState(user.gender || "");
+  const [detailAge, setDetailAge] = useState(user.age ? String(user.age) : "");
   const [savingAvatar, setSavingAvatar] = useState(false);
+  const [savingDetails, setSavingDetails] = useState(false);
+  const detailSheetMaxHeight = Math.round(windowHeight * (Platform.OS === "android" ? 0.84 : 0.92));
+  const displayGender = user.gender
+    ? String(user.gender).charAt(0).toUpperCase() + String(user.gender).slice(1)
+    : "Not set";
+  const displayAge = user.age ? `${user.age}` : "Not set";
+
+  const openPersonalDetails = useCallback(() => {
+    setDetailFullName(user.fullName || "");
+    setDetailEmail(user.email || "");
+    setDetailGender(user.gender || "");
+    setDetailAge(user.age ? String(user.age) : "");
+    setShowPersonalDetails(true);
+  }, [user.age, user.email, user.fullName, user.gender]);
+
+  const savePersonalDetails = useCallback(async () => {
+    const nextName = String(detailFullName || "").trim().replace(/\s+/g, " ");
+    const nextEmail = String(detailEmail || "").trim().toLowerCase();
+    const nextGender = ["male", "female", "other"].includes(detailGender) ? detailGender : null;
+    const nextAge = detailAge === "" ? null : Number(detailAge);
+
+    if (nextName.length < 2) {
+      Alert.alert("Name required", "Enter a name of at least 2 characters.");
+      return;
+    }
+    if (nextEmail && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(nextEmail)) {
+      Alert.alert("Invalid email", "Enter a valid email address or leave it blank.");
+      return;
+    }
+    if (nextAge !== null && (!Number.isFinite(nextAge) || nextAge < 13 || nextAge > 80)) {
+      Alert.alert("Invalid age", "Select an age between 13 and 80.");
+      return;
+    }
+    if (!session?.requestJson) {
+      Alert.alert("Profile not saved", "Please reopen the app and try again.");
+      return;
+    }
+
+    setSavingDetails(true);
+    try {
+      const result = await session.requestJson("/api/auth/me", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          fullName: nextName,
+          email: nextEmail || null,
+          gender: nextGender,
+          age: nextAge,
+        }),
+      });
+      const nextUser = result?.user || {
+        fullName: nextName,
+        email: nextEmail || null,
+        gender: nextGender,
+        age: nextAge,
+      };
+      onProfileChange?.(nextUser);
+      setShowPersonalDetails(false);
+      Alert.alert("Profile updated", "Your personal details were saved.");
+    } catch (error) {
+      Alert.alert("Profile not saved", error.message || "Check your connection and try again.");
+    } finally {
+      setSavingDetails(false);
+    }
+  }, [detailAge, detailEmail, detailFullName, detailGender, onProfileChange, session]);
 
   return (
     <View style={{ flex: 1, backgroundColor: C.white }}>
       <StatusBar barStyle={C.isDark ? "light-content" : "dark-content"} backgroundColor={C.white} />
-      <View style={[s.homeTopBar, { paddingBottom: 20, backgroundColor: C.white }]}>
-        <SafeAreaView style={{ backgroundColor: C.white }}>
-          <View style={[s.homeTopBarInner, s.pageHeaderLogoOnly]}>
+      <View style={[s.homeTopBar, { paddingBottom: 8, backgroundColor: C.white }]}>
+        <SafeAreaView edges={["top", "left", "right"]} style={{ backgroundColor: C.white }}>
+          <View style={[s.homeTopBarInner, s.pageHeaderLogoOnly, isTablet && s.tabletContentFrame]}>
             <TouchableOpacity
               onPress={onGoToHome}
               style={{ position: "absolute", left: 16, width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, alignItems: "center", justifyContent: "center" }}
@@ -9635,18 +10678,33 @@ function ProfileScreen({ user, session, onLogout, onDeleteAccount, onGoToHome, o
             >
               <Ionicons name="arrow-back" size={22} color={C.text} />
             </TouchableOpacity>
-            <SkillomateLogo size="sm" />
+            <SkillomateLogo size="sm" onPress={onGoToHome} />
           </View>
         </SafeAreaView>
-        <View style={{ alignItems: "center", marginTop: 8 }}>
+      </View>
+
+      <ScrollView
+        style={s.profileScroll}
+        contentContainerStyle={[{ padding: 16, paddingTop: 10, paddingBottom: 160 }, isTablet && s.tabletListContent]}
+        refreshControl={onRefresh ? (
+          <RefreshControl
+            refreshing={refreshing}
+            onRefresh={onRefresh}
+            tintColor={C.primary}
+            colors={[C.primary]}
+            progressBackgroundColor={C.cardBg}
+          />
+        ) : undefined}
+      >
+        <View style={s.profileHero}>
           <TouchableOpacity
-            onPress={() => { setTempAvatar(user.avatar || "a1"); setShowAvatarPicker(true); }}
+            onPress={() => { setTempAvatar(user.avatar || "a1"); setTempFullName(user.fullName || ""); setShowAvatarPicker(true); }}
             style={{ position: "relative" }}
             accessibilityRole="button"
             accessibilityLabel="Change profile avatar"
           >
             <View style={s.profileAvatarLg}>
-              <AvatarImage avatarId={user.avatar || "a1"} size={90} style={{ borderRadius: 0 }} />
+              <AvatarImage avatarId={user?.avatar || "a1"} size={90} style={{ borderRadius: 0 }} />
             </View>
             <View style={{ position: "absolute", bottom: 0, right: 0, width: 26, height: 26, borderRadius: 13, backgroundColor: C.primary, borderWidth: 2, borderColor: C.white, alignItems: "center", justifyContent: "center" }}>
               <Ionicons name="pencil" size={12} color={C.onPrimary} />
@@ -9679,7 +10737,7 @@ function ProfileScreen({ user, session, onLogout, onDeleteAccount, onGoToHome, o
                   <Text style={{ color: C.primary, fontWeight: "800" }}>Choose From Photos</Text>
                 </TouchableOpacity>
 
-                <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 12, marginBottom: 24 }}>
+                <View style={{ flexDirection: "row", flexWrap: "wrap", justifyContent: "center", gap: 12, marginBottom: 22 }}>
                   {DEMO_AVATARS.map(av => (
                     <TouchableOpacity
                       key={av.id}
@@ -9697,11 +10755,36 @@ function ProfileScreen({ user, session, onLogout, onDeleteAccount, onGoToHome, o
                   ))}
                 </View>
 
+                <View style={s.profileNameEditor}>
+                  <Text style={s.profileNameEditorLabel}>Name</Text>
+                  <TextInput
+                    value={tempFullName}
+                    onChangeText={setTempFullName}
+                    placeholder="Enter your name"
+                    placeholderTextColor={C.textMuted}
+                    style={s.profileNameEditorInput}
+                    editable={!savingAvatar}
+                    maxLength={80}
+                    returnKeyType="done"
+                    accessibilityLabel="Profile name"
+                  />
+                </View>
+
                 <TouchableOpacity
                   onPress={async () => {
+                    const nextName = String(tempFullName || "").trim().replace(/\s+/g, " ");
+                    if (nextName.length < 2) {
+                      Alert.alert("Name required", "Enter a name of at least 2 characters.");
+                      return;
+                    }
+                    if (!session?.requestJson) {
+                      Alert.alert("Profile not saved", "Please reopen the app and try again.");
+                      return;
+                    }
                     setSavingAvatar(true);
                     try {
-                      let data;
+                      let data = null;
+                      let nextProfile = {};
                       if (tempAvatar?.uri) {
                         const imageResponse = await fetch(tempAvatar.uri);
                         const imageBytes = await imageResponse.blob();
@@ -9717,11 +10800,25 @@ function ProfileScreen({ user, session, onLogout, onDeleteAccount, onGoToHome, o
                           body: JSON.stringify({ avatar: tempAvatar }),
                         });
                       }
-                      if (data?.avatar) { onAvatarChange?.(data.avatar); setShowAvatarPicker(false); }
+                      if (data?.avatar) {
+                        nextProfile.avatar = data.avatar;
+                        onAvatarChange?.(data.avatar);
+                      }
+                      if (nextName !== String(user.fullName || "").trim()) {
+                        const profileData = await session.requestJson("/api/auth/me", {
+                          method: "PATCH",
+                          headers: { "Content-Type": "application/json" },
+                          body: JSON.stringify({ fullName: nextName }),
+                        });
+                        nextProfile = { ...nextProfile, ...(profileData?.user || { fullName: nextName }) };
+                      }
+                      if (Object.keys(nextProfile).length) onProfileChange?.(nextProfile);
+                      setShowAvatarPicker(false);
                     } catch (uploadError) {
-                      Alert.alert("Photo not saved", uploadError.message || "Check your connection and try again.");
+                      Alert.alert("Profile not saved", uploadError.message || "Check your connection and try again.");
+                    } finally {
+                      setSavingAvatar(false);
                     }
-                    setSavingAvatar(false);
                   }}
                   style={[s.btn, s.btnFill, { marginTop: 0 }]}
                   disabled={savingAvatar}
@@ -9731,7 +10828,7 @@ function ProfileScreen({ user, session, onLogout, onDeleteAccount, onGoToHome, o
                 >
                   {savingAvatar
                     ? <ActivityIndicator color={C.onPrimary} />
-                    : <Text style={s.btnText}>Save Avatar</Text>
+                    : <Text style={s.btnText}>Save Profile</Text>
                   }
                 </TouchableOpacity>
               </Pressable>
@@ -9741,54 +10838,59 @@ function ProfileScreen({ user, session, onLogout, onDeleteAccount, onGoToHome, o
           {!!user.email && <Text style={{ color: C.textSub, fontSize: 13, marginTop: 2 }}>{user.email}</Text>}
           <View style={[s.subBadge, { backgroundColor: isActive ? C.primaryLight : C.lightGray }]}>
             <Text style={{ color: isActive ? C.primary : C.textMuted, fontWeight: "600", fontSize: 12 }}>
-              {user.subscriptionStatus}
+              {currentPlan.planLabel}
             </Text>
           </View>
         </View>
-      </View>
 
-      <ScrollView
-        style={s.profileScroll}
-        contentContainerStyle={{ padding: 16, paddingBottom: 160 }}
-        refreshControl={onRefresh ? (
-          <RefreshControl
-            refreshing={refreshing}
-            onRefresh={onRefresh}
-            tintColor={C.primary}
-            colors={[C.primary]}
-            progressBackgroundColor={C.cardBg}
-          />
-        ) : undefined}
-      >
         {/* Stats row */}
         <View style={{
           flexDirection: "row", backgroundColor: C.cardBg, borderRadius: 16,
           borderWidth: 1, borderColor: C.border, marginBottom: 16, overflow: "hidden",
         }}>
           {[
-            { label: "Days Learning", value: "—" },
+            { label: "Days Learning", value: statisticValue("daysLearning") },
             { label: "Certificates", value: String(certificatesCount || 0) },
-            { label: "Courses Done", value: "—" },
+            { label: "Courses Done", value: statisticValue("coursesDone") },
           ].map((stat, i, arr) => (
             <View key={i} style={{
               flex: 1, alignItems: "center", paddingVertical: 16,
               borderRightWidth: i < arr.length - 1 ? 1 : 0, borderRightColor: C.border,
             }}>
-              <Text style={{ color: C.primary, fontWeight: "900", fontSize: 22 }}>{stat.value}</Text>
+              <Text style={{ color: C.primary, fontWeight: "900", fontSize: stat.value === "Loading…" ? 12 : 22 }}>{stat.value}</Text>
               <Text style={{ color: C.textMuted, fontSize: 10, fontWeight: "600", marginTop: 3, textAlign: "center" }}>{stat.label}</Text>
             </View>
           ))}
         </View>
 
+        <Text style={{ color: C.textMuted, fontSize: 11, textAlign: "center", marginBottom: 16 }} accessibilityLiveRegion="polite">
+          {learningStatsError
+            ? "Learning stats could not be loaded. Pull down to retry."
+            : "Learning days count recorded lesson activity by UTC date; older activity may be incomplete."}
+        </Text>
+
         {/* Account Info */}
         <View style={s.profileInfoCard}>
-          <Text style={s.profileInfoCardTitle}>Account Info</Text>
+          <View style={s.profileInfoCardHeader}>
+            <Text style={s.profileInfoCardTitle}>Account Info</Text>
+            <TouchableOpacity
+              style={s.profileInfoEditButton}
+              onPress={openPersonalDetails}
+              accessibilityRole="button"
+              accessibilityLabel="Edit personal details"
+            >
+              <Ionicons name="create-outline" size={16} color={C.primary} />
+              <Text style={s.profileInfoEditText}>Edit</Text>
+            </TouchableOpacity>
+          </View>
           {[
             { icon: "person-outline", label: "Full Name", value: user.fullName },
-            user.email && { icon: "mail-outline", label: "Email", value: user.email },
+            { icon: "mail-outline", label: "Email", value: user.email || "Not set" },
             user.mobileNumber && { icon: "call-outline", label: "Phone", value: user.mobileNumber },
+            { icon: "person-circle-outline", label: "Gender", value: displayGender },
+            { icon: "hourglass-outline", label: "Age", value: displayAge },
             memberSince && { icon: "calendar-outline", label: "Member Since", value: memberSince },
-            { icon: "shield-checkmark-outline", label: "Plan", value: user.subscriptionStatus === "none" ? "Free" : user.subscriptionStatus },
+            { icon: "shield-checkmark-outline", label: "Plan", value: currentPlan.planLabel },
           ].filter(Boolean).map((row, i, arr) => (
             <View key={i} style={[s.profileInfoRow, i < arr.length - 1 && s.profileInfoRowBorder]}>
               <View style={s.profileInfoIcon}>
@@ -9800,6 +10902,43 @@ function ProfileScreen({ user, session, onLogout, onDeleteAccount, onGoToHome, o
               </View>
             </View>
           ))}
+        </View>
+
+        <View style={s.themeCard}>
+          <View style={s.themeCardHeader}>
+            <View style={s.profileInfoIcon}>
+              <Ionicons name="color-palette-outline" size={16} color={C.primary} />
+            </View>
+            <View style={{ flex: 1, minWidth: 0 }}>
+              <Text style={s.themeTitle}>App Theme</Text>
+              <Text style={s.themeSubtitle}>
+                {activeThemeMode === "system" ? `System is using ${resolvedThemeLabel}` : `${resolvedThemeLabel} appearance active`}
+              </Text>
+            </View>
+            <View style={s.themeResolvedBadge}>
+              <Text style={s.themeResolvedBadgeText}>{resolvedThemeLabel}</Text>
+            </View>
+          </View>
+          <View style={s.themeToggle}>
+            {THEME_OPTIONS.map(option => {
+              const selected = activeThemeMode === option.key;
+              return (
+                <TouchableOpacity
+                  key={option.key}
+                  style={[s.themeOption, selected && s.themeOptionActive]}
+                  onPress={() => onThemeChange?.(option.key)}
+                  accessibilityRole="radio"
+                  accessibilityLabel={`${option.label} theme`}
+                  accessibilityHint={option.detail}
+                  accessibilityState={{ selected }}
+                  activeOpacity={0.85}
+                >
+                  <Ionicons name={option.icon} size={16} color={selected ? C.onPrimary : C.textSub} />
+                  <Text style={[s.themeOptionText, selected && s.themeOptionTextActive]}>{option.label}</Text>
+                </TouchableOpacity>
+              );
+            })}
+          </View>
         </View>
 
         {/* Menu items */}
@@ -9877,7 +11016,125 @@ function ProfileScreen({ user, session, onLogout, onDeleteAccount, onGoToHome, o
         onClose={() => setShowDeleteAccount(false)}
         onDeleteAccount={onDeleteAccount}
       />
-      <BottomNav active="" onHome={onGoToHome} onCourses={onGoToCourses} onAI={onGoToAI} onDownloads={onGoToDownloads} aiRobotId={aiRobotId} persistent />
+      <Modal visible={showPersonalDetails} transparent animationType="slide" onRequestClose={() => { if (!savingDetails) setShowPersonalDetails(false); }}>
+        <KeyboardAvoidingView
+          behavior={Platform.OS === "ios" ? "padding" : "height"}
+          keyboardVerticalOffset={Platform.OS === "android" ? (StatusBar.currentHeight || 0) : 0}
+          style={s.personalDetailsOverlay}
+        >
+          <Pressable style={StyleSheet.absoluteFill} onPress={savingDetails ? undefined : () => setShowPersonalDetails(false)} accessible={false} />
+          <View style={[s.personalDetailsSheet, { maxHeight: detailSheetMaxHeight }]}>
+            <View style={s.personalDetailsHeader}>
+              <View>
+                <Text style={s.personalDetailsEyebrow}>Profile</Text>
+                <Text style={s.personalDetailsTitle}>Personal Details</Text>
+              </View>
+              <TouchableOpacity
+                onPress={() => setShowPersonalDetails(false)}
+                disabled={savingDetails}
+                style={s.personalDetailsClose}
+                accessibilityRole="button"
+                accessibilityLabel="Close personal details"
+                accessibilityState={{ disabled: savingDetails }}
+              >
+                <Ionicons name="close" size={20} color={C.text} />
+              </TouchableOpacity>
+            </View>
+
+            <ScrollView
+              style={s.personalDetailsScroll}
+              contentContainerStyle={s.personalDetailsContent}
+              keyboardShouldPersistTaps="always"
+              keyboardDismissMode="interactive"
+              showsVerticalScrollIndicator={false}
+            >
+              <Text style={s.profileNameEditorLabel}>Full Name</Text>
+              <TextInput
+                value={detailFullName}
+                onChangeText={setDetailFullName}
+                placeholder="Enter your name"
+                placeholderTextColor={C.textMuted}
+                style={s.profileNameEditorInput}
+                editable={!savingDetails}
+                maxLength={80}
+                returnKeyType="next"
+                accessibilityLabel="Edit full name"
+              />
+
+              <Text style={[s.profileNameEditorLabel, { marginTop: 14 }]}>Email</Text>
+              <TextInput
+                value={detailEmail}
+                onChangeText={setDetailEmail}
+                placeholder="Enter email address"
+                placeholderTextColor={C.textMuted}
+                style={s.profileNameEditorInput}
+                editable={!savingDetails}
+                autoCapitalize="none"
+                autoCorrect={false}
+                keyboardType="email-address"
+                maxLength={120}
+                returnKeyType="done"
+                accessibilityLabel="Edit email address"
+              />
+
+              <Text style={[s.profileNameEditorLabel, { marginTop: 14 }]}>Gender</Text>
+              <View style={s.personalDetailsGenderRow}>
+                {["male", "female", "other"].map(value => {
+                  const selected = detailGender === value;
+                  const label = value.charAt(0).toUpperCase() + value.slice(1);
+                  return (
+                    <TouchableOpacity
+                      key={value}
+                      style={[s.genderOption, selected && s.genderOptionActive]}
+                      onPress={() => setDetailGender(value)}
+                      disabled={savingDetails}
+                      accessibilityRole="radio"
+                      accessibilityLabel={`${label} gender identity`}
+                      accessibilityState={{ selected, disabled: savingDetails }}
+                    >
+                      <Text style={[s.genderOptionText, selected && s.genderOptionTextActive]}>{label}</Text>
+                    </TouchableOpacity>
+                  );
+                })}
+              </View>
+
+              <Text style={[s.profileNameEditorLabel, { marginTop: 14 }]}>Age</Text>
+              <AgePicker value={detailAge} onChange={setDetailAge} />
+
+              <View style={s.personalDetailsReadOnly}>
+                <Ionicons name="lock-closed-outline" size={16} color={C.textMuted} />
+                <Text style={s.personalDetailsReadOnlyText}>
+                  Phone number is used for login and cannot be changed here.
+                </Text>
+              </View>
+
+              <View style={s.personalDetailsActions}>
+                <TouchableOpacity
+                  style={[s.btn, s.btnOutline, s.personalDetailsActionButton]}
+                  onPress={() => setShowPersonalDetails(false)}
+                  disabled={savingDetails}
+                  accessibilityRole="button"
+                  accessibilityLabel="Cancel editing personal details"
+                  accessibilityState={{ disabled: savingDetails }}
+                >
+                  <Text style={[s.btnText, { color: C.primary }]}>Cancel</Text>
+                </TouchableOpacity>
+                <TouchableOpacity
+                  style={[s.btn, s.btnFill, s.personalDetailsActionButton]}
+                  onPress={savePersonalDetails}
+                  disabled={savingDetails}
+                  accessibilityRole="button"
+                  accessibilityLabel="Save personal details"
+                  accessibilityState={{ disabled: savingDetails, busy: savingDetails }}
+                >
+                  {savingDetails ? <ActivityIndicator color={C.onPrimary} /> : <Text style={s.btnText}>Save</Text>}
+                </TouchableOpacity>
+              </View>
+            </ScrollView>
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
+      <BottomNav active="" onHome={onGoToHome} onCourses={onGoToCourses} onAI={onGoToAI} onDownloads={onGoToDownloads} aiRobotId={aiRobotId} persistent searchReferences={searchReferences} />
     </View>
   );
 }
@@ -10010,6 +11267,46 @@ function TypingDots({ color = C.primary }) {
   );
 }
 
+const AI_REPORT_REASONS = [
+  ["Incorrect", "incorrect"],
+  ["Harmful or unsafe", "harmful_or_unsafe"],
+  ["Inappropriate", "inappropriate"],
+  ["Privacy concern", "privacy_concern"],
+  ["Other", "other"],
+];
+
+function AiReportReasonModal({ visible, busy, error, onClose, onSubmit }) {
+  return (
+    <Modal visible={visible} transparent animationType="fade" onRequestClose={() => { if (!busy) onClose(); }}>
+      <SafeAreaView edges={["top", "bottom", "left", "right"]}
+        style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.65)", justifyContent: "center", alignItems: "center", padding: 20 }}>
+        <View accessibilityViewIsModal style={{ backgroundColor: C.cardBg, borderRadius: 20, padding: 20, width: "100%", maxWidth: 440, maxHeight: "90%" }}>
+          <Text accessibilityRole="header" style={{ color: C.text, fontSize: 20, fontWeight: "800" }}>Report response</Text>
+          <Text style={{ color: C.textSub, fontSize: 14, marginTop: 8, marginBottom: 12 }}>Why are you reporting this response?</Text>
+          <ScrollView style={{ flexShrink: 1 }} contentContainerStyle={{ gap: 6 }}>
+            {AI_REPORT_REASONS.map(([label, reason]) => (
+              <TouchableOpacity key={reason} onPress={() => onSubmit(reason)} disabled={busy}
+                accessibilityRole="button" accessibilityLabel={`Report AI response: ${label}`}
+                accessibilityState={{ disabled: busy }}
+                style={{ minHeight: 48, paddingVertical: 14, paddingHorizontal: 12, borderRadius: 10, backgroundColor: C.bg, opacity: busy ? 0.55 : 1 }}>
+                <Text style={{ color: C.text, fontSize: 15, fontWeight: "600" }}>{label}</Text>
+              </TouchableOpacity>
+            ))}
+          </ScrollView>
+          {!!error && <Text accessibilityLiveRegion="polite" style={{ color: C.danger, marginTop: 12 }}>{error}</Text>}
+          {busy && <View accessibilityLiveRegion="polite" style={{ flexDirection: "row", alignItems: "center", gap: 8, marginTop: 12 }}>
+            <ActivityIndicator color={C.primary} /><Text style={{ color: C.textSub }}>Sending report…</Text>
+          </View>}
+          <TouchableOpacity onPress={onClose} disabled={busy} accessibilityRole="button" accessibilityLabel="Cancel AI response report"
+            accessibilityState={{ disabled: busy }} style={{ minHeight: 48, justifyContent: "center", alignItems: "center", marginTop: 8 }}>
+            <Text style={{ color: C.primary, fontWeight: "700", fontSize: 15, opacity: busy ? 0.55 : 1 }}>Cancel</Text>
+          </TouchableOpacity>
+        </View>
+      </SafeAreaView>
+    </Modal>
+  );
+}
+
 function AiAssistantScreen({
   mode = "master",
   fixedCourse = null,
@@ -10021,12 +11318,32 @@ function AiAssistantScreen({
   onGoToDownloads,
   onGoToProfile,
   onRobotChange,
+  activeCourseHint = null,
   isRootTabActive = true,
-  suppressHeader = false,
 }) {
+  const { width } = useWindowDimensions();
+  const safeAreaInsets = useSafeAreaInsets();
+  // Read live insets for notches and edge-to-edge Android layouts. This header
+  // owns its top padding; SafeAreaView below handles only the side insets.
+  const headerTopPadding = Math.max(
+    safeAreaInsets.top,
+    Platform.OS === "android" ? StatusBar.currentHeight || 0 : 0,
+  ) + 8;
+  const isTablet = width >= 768;
   const aiMounted = useRef(false);
   useEffect(() => { aiMounted.current = true; return () => { aiMounted.current = false; }; }, []);
   const aiInFlight = useRef(false);
+  const [reportMessage, setReportMessage] = useState(null);
+  const [reportBusy, setReportBusy] = useState(false);
+  const [reportError, setReportError] = useState("");
+  const reportInFlight = useRef(false);
+  const reportGeneration = useRef(0);
+  useEffect(() => {
+    setReportMessage(null); setReportBusy(false); setReportError("");
+    reportInFlight.current = false;
+    reportGeneration.current += 1;
+    return () => { reportGeneration.current += 1; reportInFlight.current = false; };
+  }, [user?._id, user?.sessionId]);
   const isCourseMode = mode === "course";
   const [courseId, setCourseId] = useState(null);
   const [courseName, setCourseName] = useState(isCourseMode ? fixedCourse?.title || "Course AI" : "Master AI");
@@ -10035,21 +11352,15 @@ function AiAssistantScreen({
     {
       role: "assistant",
       content: isCourseMode
-        ? `Ask doubts from ${fixedCourse?.title || "this course"}. I will answer only from this course's indexed lessons.`
-        : "Ask anything from your indexed courses. I can search across all course lessons.",
+        ? `Ask about ${fixedCourse?.title || "this course"}. I will use the available lesson material to answer.`
+        : "Ask about your courses. I can search the available lesson material.",
     },
   ]);
   const [input, setInput] = useState("");
   const [loading, setLoading] = useState(false);
   const [status, setStatus] = useState("checking");
-  const [aiConsent, setAiConsent] = useState({
-    granted: false,
-    policyVersion: AI_CONSENT_POLICY_VERSION,
-    providerNames: ["fal.ai", "OpenRouter", "Google Gemini"],
-  });
-  const [aiConsentLoading, setAiConsentLoading] = useState(true);
-  const [showAiConsent, setShowAiConsent] = useState(false);
-  const pendingAiPrompt = useRef("");
+  const [availabilityError, setAvailabilityError] = useState("");
+  const [availabilityAttempt, setAvailabilityAttempt] = useState(0);
   const [robotId, setRobotId] = useState(DEFAULT_AI_ROBOT_ID);
   const [showRobotPicker, setShowRobotPicker] = useState(false);
   const [assistantName, setAssistantName] = useState(DEFAULT_AI_NAME);
@@ -10061,36 +11372,22 @@ function AiAssistantScreen({
   const [historyOpen, setHistoryOpen] = useState(false);
   const listRef = useRef(null);
   const aiGeneration = useRef(0);
+  const [loadedChatStorageKey, setLoadedChatStorageKey] = useState(null);
   const chatStorageKey = useMemo(
-    () => aiChatStorageKey(user, mode, fixedCourse),
-    [fixedCourse?._id, fixedCourse?.id, fixedCourse?.slug, fixedCourse?.title, mode, user?._id, user?.id]
+    () => aiChatStorageKey(user, mode, fixedCourse, activeCourseHint),
+    [fixedCourse?._id, fixedCourse?.id, fixedCourse?.slug, fixedCourse?.title, activeCourseHint?._id, activeCourseHint?.id, activeCourseHint?.slug, mode, user?._id, user?.id]
   );
+  const activeCourseHintId = isCourseMode
+    ? null
+    : String(activeCourseHint?._id || activeCourseHint?.id || activeCourseHint?.slug || "").trim();
 
   const introMessages = useCallback((content = null) => [{
     role: "assistant",
     content: content || (isCourseMode
-      ? `Ask doubts from ${fixedCourse?.title || "this course"}. I will answer only from this course's indexed lessons.`
-      : "Ask anything from your indexed courses. I can search across all course lessons."),
+      ? `Ask about ${fixedCourse?.title || "this course"}. I will use the available lesson material to answer.`
+      : "Ask about your courses. I can search the available lesson material."),
     createdAt: Date.now(),
   }], [fixedCourse?.title, isCourseMode]);
-
-  const replaceActiveConversationMessages = useCallback((nextMessages) => {
-    const normalizedMessages = nextMessages.map(message => ({
-      ...message,
-      createdAt: message.createdAt || Date.now(),
-    })).slice(-MAX_AI_CHAT_MESSAGES);
-    setMessages(normalizedMessages);
-    if (!activeConversationId) return;
-    setConversations(current => {
-      const next = current.map(session => (
-        session.id === activeConversationId
-          ? { ...session, messages: normalizedMessages, updatedAt: Date.now() }
-          : session
-      ));
-      writeAiChatSessions(chatStorageKey, next);
-      return next;
-    });
-  }, [activeConversationId, chatStorageKey]);
 
   const appendAiConversationMessage = useCallback((sessionId, message) => {
     const record = {
@@ -10098,6 +11395,8 @@ function AiAssistantScreen({
       id: message.id || null,
       content: String(message.content || "").slice(0, 4000),
       failed: Boolean(message.failed),
+      provider: message.provider || null,
+      outcome: message.outcome || null,
       createdAt: Date.now(),
     };
     setMessages(current => [...current, record].slice(-MAX_AI_CHAT_MESSAGES));
@@ -10143,31 +11442,6 @@ function AiAssistantScreen({
   }, [introMessages]);
 
   useEffect(() => {
-    if (!user?._id || !session) {
-      setAiConsentLoading(false);
-      setAiConsent({
-        granted: false,
-        policyVersion: AI_CONSENT_POLICY_VERSION,
-        providerNames: ["fal.ai", "OpenRouter", "Google Gemini"],
-      });
-      return;
-    }
-    let cancelled = false;
-    setAiConsentLoading(true);
-    session.requestJson("/api/ai/consent")
-      .then(value => {
-        if (!cancelled) setAiConsent(value);
-      })
-      .catch(() => {
-        if (!cancelled) setAiConsent(current => ({ ...current, granted: false }));
-      })
-      .finally(() => {
-        if (!cancelled) setAiConsentLoading(false);
-      });
-    return () => { cancelled = true; };
-  }, [session, user?._id]);
-
-  useEffect(() => {
     AsyncStorage.getItem(AI_AVATAR_STORAGE_KEY).then(saved => {
       const nextRobotId = saved && AI_ROBOT_IMAGES[saved] ? saved : DEFAULT_AI_ROBOT_ID;
       setRobotId(nextRobotId);
@@ -10196,6 +11470,8 @@ function AiAssistantScreen({
 
   useEffect(() => {
     let cancelled = false;
+    aiGeneration.current += 1;
+    setLoadedChatStorageKey(null);
     AsyncStorage.getItem(chatStorageKey)
       .then(raw => {
         if (cancelled) return;
@@ -10208,6 +11484,7 @@ function AiAssistantScreen({
         setMessages(initial.messages);
         setInput("");
         setHistoryOpen(false);
+        setLoadedChatStorageKey(chatStorageKey);
       })
       .catch(() => {
         if (cancelled) return;
@@ -10215,6 +11492,7 @@ function AiAssistantScreen({
         setConversations([initial]);
         setActiveConversationId(initial.id);
         setMessages(initial.messages);
+        setLoadedChatStorageKey(chatStorageKey);
       });
     return () => { cancelled = true; };
   }, [chatStorageKey, introMessages]);
@@ -10230,118 +11508,77 @@ function AiAssistantScreen({
   }
 
   useEffect(() => {
+    if (!isCourseMode && !isRootTabActive) {
+      return;
+    }
+
+    setAvailabilityError("");
     if (!AI_FEATURE_ENABLED) {
       setStatus("offline");
       setCourseScopeReady(false);
-      replaceActiveConversationMessages([
-        {
-          role: "assistant",
-          content: "AI is paused for now.",
-        },
-      ]);
       return;
     }
 
     if (!user?._id || !user?.sessionId) {
       setStatus("offline");
       setCourseScopeReady(false);
-      replaceActiveConversationMessages([{
-        role: "assistant",
-        content: "Please log in again before using Nex AI.",
-      }]);
       return;
     }
 
+    let cancelled = false;
+    const controller = new AbortController();
+    setStatus("checking");
+    if (isCourseMode) { setCourseId(null); setCourseScopeReady(false); }
     Promise.all([
-      fetch(`${API_BASE}/api/health/db`).then(async res => {
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "Could not check Nex AI");
-        return data;
-      }),
-      fetch(`${API_BASE}/api/courses`).then(async res => {
-        const data = await res.json();
-        if (!res.ok) throw new Error(data.error || "Could not load Nex AI courses");
-        return data;
-      }),
+      fetchApiJson("/api/health/db", null, controller.signal),
+      fetchApiJson("/api/courses", null, controller.signal),
     ])
       .then(([health, data]) => {
-        setStatus(health.ok ? "online" : "offline");
-        const nextCourses = Array.isArray(data) ? data : [];
+        if (cancelled) return;
+        if (health?.ok !== true || !Array.isArray(data)) throw new Error("AI availability could not be verified");
+        setStatus("online");
+        const nextCourses = data;
         if (isCourseMode) {
           const matchedCourse = findIndexedAiCourse(fixedCourse, nextCourses);
           if (matchedCourse) {
-            setCourseId(matchedCourse.id);
+            setCourseId(String(matchedCourse._id || matchedCourse.id));
             setCourseName(formatAiCourseName(matchedCourse));
-            replaceActiveConversationMessages([
-              {
-                role: "assistant",
-                content: `Ask doubts from ${fixedCourse?.title || formatAiCourseName(matchedCourse)}. I will answer only from this course.`,
-              },
-            ]);
           } else {
             setCourseId(null);
             setCourseName(fixedCourse?.title || "Course AI");
-            replaceActiveConversationMessages([
-              {
-                role: "assistant",
-                content: "This course is not indexed for AI yet. Add its transcript to the AI knowledge base to enable course-specific answers.",
-              },
-            ]);
+            setAvailabilityError("This course’s lesson material is not ready for AI yet. Please try again later.");
+            setStatus("offline");
           }
           setCourseScopeReady(Boolean(matchedCourse));
         }
       })
-      .catch(() => {
+      .catch(error => {
+        if (cancelled) return;
+        // Stop the other request if one half of the availability check fails.
+        controller.abort();
         setStatus("offline");
+        setAvailabilityError(error?.name === "AbortError"
+          ? "The AI availability check took too long. Please try again."
+          : "Could not check AI availability. Check your connection and try again.");
         if (isCourseMode) {
           setCourseScopeReady(false);
-          replaceActiveConversationMessages([
-            {
-              role: "assistant",
-              content: "I could not load the AI course index. Check that the AI service is running.",
-            },
-          ]);
         }
       });
-  }, [fixedCourse, isCourseMode, replaceActiveConversationMessages, user?._id, user?.sessionId]);
+    return () => { cancelled = true; controller.abort(); };
+  }, [fixedCourse?._id, fixedCourse?.id, fixedCourse?.slug, isCourseMode, isRootTabActive, user?._id, user?.sessionId, availabilityAttempt]);
+
+  const scrollAiToEnd = useCallback((animated = true) => {
+    requestAnimationFrame(() => listRef.current?.scrollToEnd?.({ animated }));
+  }, []);
 
   useEffect(() => {
-    const scrollTimer = setTimeout(() => listRef.current?.scrollToEnd?.({ animated: true }), 80);
-    return () => clearTimeout(scrollTimer);
-  }, [messages, loading]);
-
-  async function saveAiConsent(granted) {
-    if (!session) return null;
-    setAiConsentLoading(true);
-    try {
-      const next = await session.requestJson("/api/ai/consent", {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ granted }),
-      });
-      setAiConsent(next);
-      setShowAiConsent(false);
-      return next;
-    } catch (_) {
-      Alert.alert("Privacy choice not saved", "Check your connection and try again.");
-      return null;
-    } finally {
-      setAiConsentLoading(false);
-    }
-  }
-
-  async function allowAiAndContinue() {
-    const next = await saveAiConsent(true);
-    if (!isAiConsentCurrent(next)) return;
-    const queued = pendingAiPrompt.current;
-    pendingAiPrompt.current = "";
-    if (queued) sendAiMessage(queued, { consentOverride: true });
-  }
-
-  async function declineAiConsent() {
-    pendingAiPrompt.current = "";
-    await saveAiConsent(false);
-  }
+    const firstScroll = setTimeout(() => scrollAiToEnd(true), 80);
+    const settledScroll = setTimeout(() => scrollAiToEnd(false), 260);
+    return () => {
+      clearTimeout(firstScroll);
+      clearTimeout(settledScroll);
+    };
+  }, [messages, loading, scrollAiToEnd]);
 
   async function clearAiHistory() {
     try {
@@ -10360,57 +11597,52 @@ function AiAssistantScreen({
   }
 
   function reportAiResponse(message) {
+    if (reportInFlight.current) return;
     if (!message?.id) {
-      Alert.alert("Report unavailable", "This older response does not have a report identifier.");
+      Alert.alert("Report unavailable", "This older response cannot be reported. Please report a newer response.");
       return;
     }
-    const reasons = [
-      ["Incorrect", "incorrect"],
-      ["Harmful or unsafe", "harmful_or_unsafe"],
-      ["Inappropriate", "inappropriate"],
-      ["Privacy concern", "privacy_concern"],
-      ["Other", "other"],
-    ];
-    Alert.alert("Report response", "Why are you reporting this response?", [
-      ...reasons.map(([label, reason]) => ({
-        text: label,
-        onPress: async () => {
-          try {
-            const result = await session.requestJson("/api/ai/reports", {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({ messageId: message.id, reason, response: message.content }),
-            });
-            Alert.alert("Report received", result.message || "Thanks. We will review this response.");
-          } catch (_) {
-            Alert.alert("Report not sent", "Check your connection and try again.");
-          }
-        },
-      })),
-      { text: "Cancel", style: "cancel" },
-    ]);
+    setReportError("");
+    setReportMessage({ id: message.id, content: message.content });
   }
 
-  async function sendAiMessage(value = input, options = {}) {
-    const question = value.trim();
-    if (!question || loading || aiInFlight.current) return;
-    if (!options.consentOverride && !isAiConsentCurrent(aiConsent)) {
-      pendingAiPrompt.current = question;
-      setShowAiConsent(true);
-      return;
+  async function submitAiReport(reason) {
+    if (!reportMessage?.id || reportInFlight.current || !AI_REPORT_REASONS.some(([, value]) => value === reason)) return;
+    reportInFlight.current = true;
+    const generation = ++reportGeneration.current;
+    setReportBusy(true); setReportError("");
+    const current = () => aiMounted.current && generation === reportGeneration.current;
+    try {
+      const result = await session.requestJson("/api/ai/reports", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ messageId: reportMessage.id, reason, response: reportMessage.content }),
+      });
+      if (!current()) return;
+      setReportMessage(null);
+      Alert.alert("Report received", result.message || "Thanks. We will review this response.");
+    } catch (_) {
+      if (current()) setReportError("Report not sent. Check your connection and choose a reason to retry.");
+    } finally {
+      if (current()) { reportInFlight.current = false; setReportBusy(false); }
     }
+  }
+
+  async function sendAiMessage(value = input) {
+    const question = value.trim();
+    if (!question || loading || aiInFlight.current || loadedChatStorageKey !== chatStorageKey) return;
     if (!AI_FEATURE_ENABLED) {
       setInput("");
       const targetSessionId = activeConversationId || createAiConversationSession(introMessages()).id;
       appendAiConversationMessage(targetSessionId, { role: "user", content: question });
-      appendAiConversationMessage(targetSessionId, { role: "assistant", content: "AI is paused for now." });
+      appendAiConversationMessage(targetSessionId, { role: "assistant", failed: true, content: "AI is paused for now." });
       return;
     }
     if (isCourseMode && !courseId) {
       const targetSessionId = activeConversationId || createAiConversationSession(introMessages()).id;
       appendAiConversationMessage(targetSessionId, {
-        role: "assistant",
-        content: "I cannot answer for this course yet because it is not indexed in the AI knowledge base.",
+        role: "assistant", failed: true,
+        content: "This course’s lesson material is not ready for AI yet. Please try again later.",
       });
       return;
     }
@@ -10423,18 +11655,28 @@ function AiAssistantScreen({
     aiInFlight.current = true;
 
     try {
-      const data = await requestTutor({ baseUrl: API_BASE, user, question, courseId, messages, assistantName, session });
+      const data = await requestTutor({
+        baseUrl: API_BASE,
+        user,
+        question,
+        courseId,
+        activeCourseId: activeCourseHintId,
+        conversationId: activeConversationId,
+        messages,
+        assistantName,
+        session,
+      });
       if (!aiMounted.current || requestGeneration !== aiGeneration.current) return;
       setStatus("online");
-      appendAiConversationMessage(requestSessionId, { id: data.messageId, role: "assistant", content: data.answer });
+      appendAiConversationMessage(requestSessionId, { id: data.messageId, role: "assistant", content: data.answer, provider: data.provider, privateAccount: data.privateAccount, outcome: data.outcome });
     } catch (error) {
       if (!aiMounted.current || requestGeneration !== aiGeneration.current || ["SESSION_CHANGED", "SESSION_EXPIRED"].includes(error.code)) return;
       setInput(question);
       appendAiConversationMessage(requestSessionId, {
-        role: "assistant", failed: true,
+        role: "assistant", failed: true, outcome: error.outcome,
         content: error.name === "AbortError" ? "Nex AI took too long. Please try again." : error.message || "I could not reach Nex AI. Please try again.",
       });
-      setStatus("offline");
+      if (!["AI_CONSENT_DECLINED", "AI_CONSENT_REQUIRED"].includes(error.code)) setStatus("offline");
     } finally {
       aiInFlight.current = false;
       if (aiMounted.current) setLoading(false);
@@ -10442,22 +11684,67 @@ function AiAssistantScreen({
   }
 
   const hasConversation = messages.some(message => message.role === "user") || loading;
-  const assistantStatusText = status !== "online"
+  const assistantStatusText = status === "checking" ? "Checking availability…" : status !== "online"
     ? "Unavailable"
     : isCourseMode
-      ? courseScopeReady ? "Scoped to this course" : "Course not indexed"
+      ? courseScopeReady ? "Using this course’s lessons" : "Lesson material not ready"
       : "Active now";
   const visibleConversations = conversations.filter(session => session.messages?.some(message => message.role === "user"));
+  const aiTheme = C.isDark
+    ? {
+      screen: "#000000",
+      top: "#050505",
+      topBorder: "rgba(255,255,255,0.12)",
+      identityBorder: "rgba(255,255,255,0.08)",
+      icon: "#D9D2C8",
+      iconStrong: "#F5F1E8",
+      title: "#FFFFFF",
+      text: "#F5F1E8",
+      secondary: "#AFA79C",
+      promptBg: "#111418",
+      promptText: "#B9B2A8",
+      promptBorder: "rgba(231,188,104,0.6)",
+      composerBg: "#111418",
+      composerBorder: "rgba(255,255,255,0.1)",
+      historySheet: "#0B0C0E",
+      historyItem: "#111418",
+      historyItemActive: "#17130B",
+      historyClose: "#14161A",
+      overlay: "rgba(0,0,0,0.72)",
+      statusBar: "light-content",
+    }
+    : {
+      screen: C.background,
+      top: C.navigation,
+      topBorder: C.border,
+      identityBorder: C.border,
+      icon: C.textSecondary,
+      iconStrong: C.text,
+      title: C.textStrong || C.text,
+      text: C.text,
+      secondary: C.textSecondary,
+      promptBg: C.surfaceElevated,
+      promptText: C.text,
+      promptBorder: C.borderStrong,
+      composerBg: C.surfaceElevated,
+      composerBorder: C.borderStrong,
+      historySheet: C.surfaceElevated,
+      historyItem: C.surface,
+      historyItemActive: C.accentSoft || C.panel,
+      historyClose: C.surfaceWarm,
+      overlay: "rgba(23,19,11,0.32)",
+      statusBar: "dark-content",
+    };
   return (
-    <View style={s.aiScreen}>
-      <StatusBar barStyle="light-content" backgroundColor="#050505" />
-      <View style={[s.aiTopSafe, suppressHeader && s.aiTopSafeEmbedded]}>
-        {!suppressHeader && <View style={s.aiTopHeader}>
-          <SkillomateLogo size="xs" mode="dark" />
+    <View style={[s.aiScreen, { backgroundColor: aiTheme.screen }]}>
+      <StatusBar barStyle={aiTheme.statusBar} backgroundColor={aiTheme.top} />
+      <SafeAreaView edges={["left", "right"]} style={[s.aiTopSafe, { paddingTop: headerTopPadding, backgroundColor: aiTheme.top, borderBottomColor: aiTheme.topBorder }]}>
+        <View style={[s.aiTopHeader, isTablet && s.tabletContentFrame]}>
+          <SkillomateLogo size="xs" mode={C.isDark ? "dark" : "light"} onPress={onGoToHome} />
           <View style={s.aiTopHeaderSpacer} />
-        </View>}
+        </View>
 
-        <View style={s.aiIdentityBar}>
+        <View style={[s.aiIdentityBar, { borderTopColor: aiTheme.identityBorder }, isTablet && s.tabletContentFrame]}>
           <TouchableOpacity
             style={s.aiIdentityMenu}
             onPress={() => setHistoryOpen(true)}
@@ -10465,7 +11752,7 @@ function AiAssistantScreen({
             accessibilityLabel="Open chat history"
             accessibilityState={{ expanded: historyOpen }}
           >
-            <Ionicons name="menu" size={22} color="#D9D2C8" />
+            <Ionicons name="menu" size={22} color={aiTheme.icon} />
           </TouchableOpacity>
           <TouchableOpacity
             onPress={() => setShowRobotPicker(true)}
@@ -10484,10 +11771,10 @@ function AiAssistantScreen({
             accessibilityRole="button"
             accessibilityLabel={`Customize AI name. Current name: ${assistantName}`}
           >
-            <Text style={s.aiIdentityName} numberOfLines={1}>{assistantName}</Text>
+            <Text style={[s.aiIdentityName, { color: aiTheme.text }]} numberOfLines={1}>{assistantName}</Text>
             <View style={s.aiIdentityStatusRow}>
               <View style={[s.aiStatusDot, status === "online" ? s.aiStatusOnline : s.aiStatusOffline]} />
-              <Text style={s.aiIdentityStatus} numberOfLines={1}>{assistantStatusText}</Text>
+              <Text style={[s.aiIdentityStatus, { color: aiTheme.secondary }]} numberOfLines={1}>{assistantStatusText}</Text>
             </View>
           </TouchableOpacity>
           <TouchableOpacity
@@ -10496,14 +11783,25 @@ function AiAssistantScreen({
             accessibilityRole="button"
             accessibilityLabel="Start a new chat"
           >
-            <Ionicons name="add" size={23} color="#F5F1E8" />
+            <Ionicons name="add" size={23} color={aiTheme.iconStrong} />
           </TouchableOpacity>
         </View>
-      </View>
+      </SafeAreaView>
+
+      {!!availabilityError && (
+        <View style={{ flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 16, paddingVertical: 8, backgroundColor: aiTheme.composerBg }}>
+          <Text accessibilityLiveRegion="polite" style={{ color: aiTheme.text, fontSize: 13, flex: 1 }}>{availabilityError}</Text>
+          <TouchableOpacity onPress={() => setAvailabilityAttempt(value => value + 1)}
+            accessibilityRole="button" accessibilityLabel="Retry AI availability check"
+            style={{ minHeight: 44, minWidth: 60, alignItems: "center", justifyContent: "center" }}>
+            <Text style={{ color: C.primary, fontWeight: "700" }}>Retry</Text>
+          </TouchableOpacity>
+        </View>
+      )}
 
       <KeyboardAvoidingView
         behavior={Platform.OS === "ios" ? "padding" : "height"}
-        keyboardVerticalOffset={Platform.OS === "ios" ? 74 : 0}
+        keyboardVerticalOffset={0}
         style={[s.aiKeyboardArea, !isCourseMode && s.aiKeyboardAreaWithNav]}
       >
         {hasConversation ? (
@@ -10512,7 +11810,11 @@ function AiAssistantScreen({
             style={s.aiMessageList}
             data={messages}
             keyExtractor={(_, index) => String(index)}
-            contentContainerStyle={s.aiMessages}
+            contentContainerStyle={[
+              s.aiMessages,
+              isCourseMode ? s.aiMessagesCourseInset : s.aiMessagesRootInset,
+              isTablet && s.tabletListContent,
+            ]}
             initialNumToRender={12}
             maxToRenderPerBatch={8}
             windowSize={9}
@@ -10520,13 +11822,17 @@ function AiAssistantScreen({
             removeClippedSubviews={isRootTabActive ? ANDROID_CLIPPED_SUBVIEWS : false}
             keyboardShouldPersistTaps="handled"
             scrollEventThrottle={16}
+            onLayout={() => scrollAiToEnd(false)}
+            onContentSizeChange={() => scrollAiToEnd(!loading)}
             renderItem={({ item, index }) => {
               const isUser = item.role === "user";
               return (
                 <View style={[s.aiMessageRow, isUser && s.aiMessageRowUser]}>
                   {!isUser && <RobotAvatar robotId={robotId} size={46} replying={!loading && index === messages.length - 1 && messages.length > 1} />}
                   <View style={[s.aiBubble, isUser && s.aiBubbleUser]}>
-                    <AiMarkdownText content={item.content} style={[s.aiBubbleText, isUser && s.aiBubbleTextUser]} />
+                    {isUser
+                      ? <Text style={[s.aiBubbleText, s.aiBubbleTextUser]}>{item.content}</Text>
+                      : <AiMarkdownText content={item.content} style={s.aiBubbleText} />}
                     {!isUser && item.id ? (
                       <TouchableOpacity
                         onPress={() => reportAiResponse(item)}
@@ -10559,48 +11865,49 @@ function AiAssistantScreen({
         ) : (
           <ScrollView
             style={s.aiWelcomeScroll}
-            contentContainerStyle={s.aiWelcomeContent}
+            contentContainerStyle={[s.aiWelcomeContent, isTablet && s.tabletListContent]}
             showsVerticalScrollIndicator={false}
             keyboardShouldPersistTaps="handled"
           >
             <RobotAvatar robotId={robotId} size={108} />
-            <Text style={s.aiWelcomeTitle}>What can I help you learn?</Text>
-            <Text style={s.aiWelcomeSubtitle}>Ask about your course, a project problem, or practise with a quiz.</Text>
+            <Text style={[s.aiWelcomeTitle, { color: aiTheme.title }]}>What can I help you learn?</Text>
+            <Text style={[s.aiWelcomeSubtitle, { color: aiTheme.secondary }]}>Ask about your course, a project problem, or practise with a quiz.</Text>
+            <Text style={[s.aiWelcomeSubtitle, { color: aiTheme.secondary, marginTop: 8 }]}>You can ask in English, Hindi or Hinglish. To change the reply language, include it in your question.</Text>
             <View style={s.aiWelcomePrompts}>
               {AI_SUGGESTIONS.map(prompt => (
                 <TouchableOpacity
                   key={prompt}
-                  style={s.aiSuggestion}
+                  style={[s.aiSuggestion, { backgroundColor: aiTheme.promptBg, borderColor: aiTheme.promptBorder }]}
                   onPress={() => sendAiMessage(prompt)}
                   accessibilityRole="button"
                   accessibilityLabel={`Ask ${assistantName}: ${prompt}`}
                 >
-                  <Text style={s.aiSuggestionText}>{prompt}</Text>
+                  <Text style={[s.aiSuggestionText, { color: aiTheme.promptText }]}>{prompt}</Text>
                 </TouchableOpacity>
               ))}
             </View>
           </ScrollView>
         )}
 
-        <View style={[s.aiComposer, isCourseMode && s.aiComposerStandalone]}>
+        <View style={[s.aiComposer, { backgroundColor: aiTheme.composerBg, borderColor: aiTheme.composerBorder }, isCourseMode && s.aiComposerStandalone, isTablet && s.tabletContentFrame, isTablet && { marginHorizontal: 0 }]}>
           <View style={s.aiComposerRow}>
             <TextInput
-              style={s.aiInput}
+              style={[s.aiInput, { color: aiTheme.text }]}
               value={input}
               onChangeText={setInput}
               placeholder="Ask about your course or project..."
-              placeholderTextColor="#A39D95"
-              editable={!loading}
+              placeholderTextColor={C.textMuted}
+              editable={!loading && loadedChatStorageKey === chatStorageKey}
               multiline
               accessibilityLabel={`Message ${assistantName}`}
             />
             <TouchableOpacity
-              style={[s.aiSend, (!input.trim() || loading) && s.aiSendDisabled]}
+              style={[s.aiSend, (!input.trim() || loading || loadedChatStorageKey !== chatStorageKey) && s.aiSendDisabled]}
               onPress={() => sendAiMessage()}
-              disabled={!input.trim() || loading}
+              disabled={!input.trim() || loading || loadedChatStorageKey !== chatStorageKey}
               accessibilityRole="button"
               accessibilityLabel="Send message"
-              accessibilityState={{ disabled: !input.trim() || loading }}
+              accessibilityState={{ disabled: !input.trim() || loading || loadedChatStorageKey !== chatStorageKey }}
             >
               <Ionicons name="arrow-up" size={20} color="#17130B" />
           </TouchableOpacity>
@@ -10619,27 +11926,35 @@ function AiAssistantScreen({
         />
       )}
 
+      <AiReportReasonModal
+        visible={isRootTabActive && !!reportMessage}
+        busy={reportBusy}
+        error={reportError}
+        onSubmit={submitAiReport}
+        onClose={() => { if (!reportInFlight.current) { setReportMessage(null); setReportError(""); } }}
+      />
+
       <Modal
         visible={historyOpen}
         transparent
         animationType="fade"
         onRequestClose={() => setHistoryOpen(false)}
       >
-        <View style={s.aiHistoryOverlay}>
+        <View style={[s.aiHistoryOverlay, { backgroundColor: aiTheme.overlay }]}>
           <Pressable style={StyleSheet.absoluteFill} onPress={() => setHistoryOpen(false)} accessible={false} />
-          <View style={s.aiHistorySheet}>
+          <View style={[s.aiHistorySheet, { backgroundColor: aiTheme.historySheet, borderColor: aiTheme.topBorder }]}>
             <View style={s.aiHistoryHeader}>
               <View>
                 <Text style={s.aiHistoryEyebrow}>{assistantName} CHATS</Text>
-                <Text style={s.aiHistoryTitle}>Chat history</Text>
+                <Text style={[s.aiHistoryTitle, { color: aiTheme.text }]}>Chat history</Text>
               </View>
               <TouchableOpacity
                 onPress={() => setHistoryOpen(false)}
-                style={s.aiHistoryClose}
+                style={[s.aiHistoryClose, { backgroundColor: aiTheme.historyClose, borderColor: aiTheme.topBorder }]}
                 accessibilityRole="button"
                 accessibilityLabel="Close chat history"
               >
-                <Ionicons name="close" size={20} color="#F5F1E8" />
+                <Ionicons name="close" size={20} color={aiTheme.iconStrong} />
               </TouchableOpacity>
             </View>
 
@@ -10662,49 +11977,38 @@ function AiAssistantScreen({
                     <TouchableOpacity
                       key={item.id}
                       onPress={() => selectConversation(item)}
-                      style={[s.aiHistoryItem, active && s.aiHistoryItemActive]}
+                      style={[
+                        s.aiHistoryItem,
+                        { backgroundColor: aiTheme.historyItem, borderColor: aiTheme.topBorder },
+                        active && [s.aiHistoryItemActive, { backgroundColor: aiTheme.historyItemActive, borderColor: C.primary }],
+                      ]}
                       accessibilityRole="button"
                       accessibilityLabel={`Open chat ${item.title}`}
                       accessibilityState={{ selected: active }}
                     >
-                      <Text style={s.aiHistoryItemTitle} numberOfLines={1}>{item.title}</Text>
-                      <Text style={s.aiHistoryItemMeta} numberOfLines={1}>{aiChatDateLabel(item.updatedAt)} · {item.messages.length} messages</Text>
+                      <Text style={[s.aiHistoryItemTitle, { color: aiTheme.text }]} numberOfLines={1}>{item.title}</Text>
+                      <Text style={[s.aiHistoryItemMeta, { color: aiTheme.secondary }]} numberOfLines={1}>{aiChatDateLabel(item.updatedAt)} · {item.messages.length} messages</Text>
                     </TouchableOpacity>
                   );
                 })}
               </ScrollView>
             ) : (
-              <View style={s.aiHistoryEmpty}>
+              <View style={[s.aiHistoryEmpty, { backgroundColor: aiTheme.historyItem, borderColor: aiTheme.topBorder }]}>
                 <Ionicons name="chatbubble-ellipses-outline" size={26} color="#E7BC68" />
-                <Text style={s.aiHistoryEmptyText}>Your chats will appear here after you send a message.</Text>
+                <Text style={[s.aiHistoryEmptyText, { color: aiTheme.secondary }]}>Your chats will appear here after you send a message.</Text>
               </View>
             )}
             <View style={{ borderTopWidth: 1, borderTopColor: C.border, paddingTop: 14, marginTop: 10, gap: 8 }}>
               <Text style={s.aiHistoryLabel}>AI Data Controls</Text>
-              <Text style={s.aiHistoryItemMeta}>
-                Third-party AI processing: {isAiConsentCurrent(aiConsent) ? "Allowed" : "Not allowed"}
-              </Text>
-              {isAiConsentCurrent(aiConsent) ? (
-                <TouchableOpacity
-                  onPress={() => saveAiConsent(false)}
-                  style={[s.aiHistoryNewChat, { backgroundColor: C.cardBg, borderWidth: 1, borderColor: C.border }]}
-                  accessibilityRole="button"
-                  accessibilityLabel="Withdraw AI data consent"
-                >
-                  <Text style={[s.aiHistoryNewChatText, { color: C.text }]}>Withdraw consent</Text>
-                  <Ionicons name="shield-outline" size={18} color={C.primary} />
-                </TouchableOpacity>
-              ) : (
-                <TouchableOpacity
-                  onPress={() => setShowAiConsent(true)}
-                  style={[s.aiHistoryNewChat, { backgroundColor: C.cardBg, borderWidth: 1, borderColor: C.border }]}
-                  accessibilityRole="button"
-                  accessibilityLabel="Review AI privacy consent"
-                >
-                  <Text style={[s.aiHistoryNewChatText, { color: C.text }]}>Review AI privacy</Text>
-                  <Ionicons name="shield-checkmark-outline" size={18} color={C.primary} />
-                </TouchableOpacity>
-              )}
+              <TouchableOpacity
+                onPress={() => manageAiConsent({ session, user })}
+                style={[s.aiHistoryNewChat, { backgroundColor: C.cardBg, borderWidth: 1, borderColor: C.border }]}
+                accessibilityRole="button"
+                accessibilityLabel="Manage AI data sharing permission"
+              >
+                <Text style={[s.aiHistoryNewChatText, { color: C.text }]}>AI data sharing permission</Text>
+                <Ionicons name="shield-checkmark-outline" size={18} color={C.text} />
+              </TouchableOpacity>
               <TouchableOpacity
                 onPress={() => Alert.alert("Delete AI history?", "This removes your Nex AI conversations from this device and the server.", [
                   { text: "Cancel", style: "cancel" },
@@ -10718,41 +12022,6 @@ function AiAssistantScreen({
                 <Ionicons name="trash-outline" size={18} color={C.danger} />
               </TouchableOpacity>
             </View>
-          </View>
-        </View>
-      </Modal>
-
-      <Modal visible={showAiConsent} transparent animationType="fade" onRequestClose={declineAiConsent}>
-        <View style={{ flex: 1, backgroundColor: "rgba(0,0,0,0.76)", alignItems: "center", justifyContent: "center", padding: 24 }}>
-          <View style={{ backgroundColor: C.white, borderRadius: 20, borderWidth: 1, borderColor: C.border, width: "100%", maxWidth: 430, padding: 22 }}>
-            <View style={{ width: 48, height: 48, borderRadius: 24, backgroundColor: C.primaryLight, alignItems: "center", justifyContent: "center", alignSelf: "center" }}>
-              <Ionicons name="shield-checkmark-outline" size={26} color={C.primary} />
-            </View>
-            <Text style={{ color: C.text, fontSize: 21, fontWeight: "800", textAlign: "center", marginTop: 14 }}>Nex AI Privacy</Text>
-            <Text style={{ color: C.textSub, fontSize: 13, lineHeight: 20, marginTop: 10 }}>
-              To answer you, Skillomate sends your question, up to 12 recent chat messages, and relevant course or lesson context to {Array.isArray(aiConsent.providerNames) ? aiConsent.providerNames.join(", ") : "external AI providers"}.
-            </Text>
-            <Text style={{ color: C.textSub, fontSize: 13, lineHeight: 20, marginTop: 8 }}>
-              Your name is not sent. Avoid including passwords, payment details, or other sensitive personal information. You can withdraw consent and delete AI history from AI Data Controls.
-            </Text>
-            <TouchableOpacity
-              onPress={allowAiAndContinue}
-              disabled={aiConsentLoading}
-              style={[s.btn, s.btnFill, { marginTop: 18 }, aiConsentLoading && { opacity: 0.55 }]}
-              accessibilityRole="button"
-              accessibilityLabel="Allow external AI processing"
-            >
-              {aiConsentLoading ? <ActivityIndicator color={C.onPrimary} /> : <Text style={s.btnText}>Allow</Text>}
-            </TouchableOpacity>
-            <TouchableOpacity
-              onPress={declineAiConsent}
-              disabled={aiConsentLoading}
-              style={[s.btn, { marginTop: 8, borderWidth: 1, borderColor: C.border }]}
-              accessibilityRole="button"
-              accessibilityLabel="Do not allow external AI processing"
-            >
-              <Text style={[s.btnText, { color: C.text }]}>Not Now</Text>
-            </TouchableOpacity>
           </View>
         </View>
       </Modal>
@@ -10859,13 +12128,15 @@ function AiAssistantScreen({
 }
 
 function LegalContentScreen({ page = "privacy", onBack }) {
+  const { width } = useWindowDimensions();
+  const isTablet = width >= 768;
   const config = LEGAL_APP_PAGES[page] || LEGAL_APP_PAGES.privacy;
 
   return (
     <View style={s.legalScreen}>
       <StatusBar barStyle="light-content" backgroundColor={C.bg} />
-      <SafeAreaView style={s.legalSafeArea}>
-        <View style={s.legalHeader}>
+      <SafeAreaView edges={["top", "left", "right"]} style={s.legalSafeArea}>
+        <View style={[s.legalHeader, isTablet && s.tabletContentFrame]}>
           <TouchableOpacity
             onPress={onBack}
             style={s.legalBackButton}
@@ -10886,7 +12157,7 @@ function LegalContentScreen({ page = "privacy", onBack }) {
 
       <ScrollView
         style={s.legalContentScroll}
-        contentContainerStyle={s.legalContent}
+        contentContainerStyle={[s.legalContent, isTablet && s.tabletListContent]}
         showsVerticalScrollIndicator={false}
       >
         <View style={s.legalIntroCard}>
@@ -10912,12 +12183,47 @@ function LegalContentScreen({ page = "privacy", onBack }) {
   );
 }
 
+function GuestAccountScreen({ feature, onSignIn, onBrowse, onBack }) {
+  const labels = { profile: "Your profile", wishlist: "Your saved courses", certificates: "Your certificates",
+    subscription: "Your membership", ai: "Your AI tutor", downloads: "Your downloads" };
+  return (
+    <SafeAreaView style={{ flex: 1, backgroundColor: C.bg }}>
+      <TouchableOpacity onPress={onBack} style={{ padding: 20 }} accessibilityRole="button" accessibilityLabel="Back to browsing">
+        <Ionicons name="arrow-back" size={24} color={C.text} />
+      </TouchableOpacity>
+      <View style={[s.centered, { padding: 28 }]}>
+        <Ionicons name="person-circle-outline" size={64} color={C.primary} />
+        <Text style={{ color: C.text, fontSize: 24, fontWeight: "800", marginTop: 18 }}>{labels[feature] || "Your account"}</Text>
+        <Text style={{ color: C.textSub, textAlign: "center", lineHeight: 22, marginVertical: 18 }}>
+          {feature === "subscription"
+            ? "Paid lessons require an active membership. Sign in to access your purchased content. You can browse course information without an account."
+            : "Sign in to manage your account, sync learning progress and use your membership features. You can browse course information without an account."}
+        </Text>
+        <TouchableOpacity onPress={onSignIn} style={[s.btn, s.btnFill]} accessibilityRole="button" accessibilityLabel="Sign in or create an account">
+          <Text style={s.btnText}>Sign in / Create account</Text>
+        </TouchableOpacity>
+        <TouchableOpacity onPress={onBrowse} style={[s.btn, s.btnOutline, { marginTop: 14 }]} accessibilityRole="button" accessibilityLabel="Browse courses as guest">
+          <Text style={{ color: C.primary, fontWeight: "700" }}>Browse courses as guest</Text>
+        </TouchableOpacity>
+      </View>
+    </SafeAreaView>
+  );
+}
+
 // ── App ───────────────────────────────────────────────────────────────────────
-function AppContent() {
+export default function App() {
+  const systemScheme = useColorScheme();
+  const { width: appViewportWidth } = useWindowDimensions();
+  const isTabletLayout = appViewportWidth >= 768;
   const [isRestoring, setIsRestoring] = useState(true);
   const [user, setUserState] = useState(null);
+  const [showAuth, setShowAuth] = useState(false);
+  const [pendingAppLink, setPendingAppLink] = useState(null);
+  const [themeMode, setThemeMode] = useState(DEFAULT_THEME_MODE);
+  const [, setThemeVersion] = useState(0);
   const userRef = useRef(null);
   const sessionRef = useRef(null);
+  const refreshAccountEntitlementRef = useRef(null);
   const secureSessionStorageRef = useRef(null);
   if (!secureSessionStorageRef.current) {
     secureSessionStorageRef.current = createSecureSessionStorage({ secureStore: SecureStore, legacyStorage: AsyncStorage });
@@ -10925,6 +12231,7 @@ function AppContent() {
   if (!sessionRef.current) sessionRef.current = createNativeSession({
     baseUrl: API_BASE, storage: secureSessionStorageRef.current,
     onChange: next => { userRef.current = next; setUserState(next); },
+    onRefreshed: () => { refreshAccountEntitlementRef.current?.().catch(() => {}); },
     onExpired: () => {
       setSelectedCourse(null); setStartIndex(null); setCourseAiTarget(null); setMainScreen("home");
       setLoginError("Your session has ended. Please log in again.");
@@ -10932,45 +12239,66 @@ function AppContent() {
   });
   const nativeSession = sessionRef.current;
   const setUser = useCallback(value => sessionRef.current.setUser(value), []);
-  const mergeStoreEntitlement = useCallback(entitlement => {
-    setUser(previous => previous ? ({
-      ...previous,
-      entitlementState: entitlement.entitlementState,
-      entitlementActive: entitlement.entitlementActive,
-      entitlementExpiresAt: entitlement.entitlementState === "GRACE_PERIOD" ? entitlement.gracePeriodExpiresAt : entitlement.expiresAt,
-      gracePeriodExpiresAt: entitlement.gracePeriodExpiresAt,
-      entitlementSource: Platform.OS === "android" ? "google_play" : "apple",
-      subscriptionExpiry: entitlement.entitlementState === "GRACE_PERIOD" ? entitlement.gracePeriodExpiresAt : entitlement.expiresAt,
-      subscriptionStatus: entitlement.entitlementActive ? "active" : "expired",
-    }) : previous);
+  const mergeAccountEntitlement = useCallback((entitlement, ownerId, ownerSessionId) => {
+    setUser(previous => {
+      if (!previous || previous._id !== ownerId || previous.sessionId !== ownerSessionId) return previous;
+      return {
+        ...previous,
+        entitlementState: entitlement.entitlementState,
+        entitlementActive: entitlement.entitlementActive === true,
+        entitlementExpiresAt: entitlement.subscriptionExpiry || null,
+        entitlementSource: entitlement.entitlementSource || "none",
+        subscriptionExpiry: entitlement.subscriptionExpiry || null,
+        subscriptionStatus: entitlement.subscriptionStatus || "expired",
+      };
+    });
   }, [setUser]);
+  const refreshAccountEntitlement = useCallback(async () => {
+    const owner = userRef.current;
+    if (!owner?._id || !owner?.sessionId) return null;
+    const entitlement = await nativeSession.requestJson(`/api/user/${encodeURIComponent(owner._id)}/subscription`);
+    mergeAccountEntitlement(entitlement, owner._id, owner.sessionId);
+    return entitlement;
+  }, [mergeAccountEntitlement, nativeSession]);
+  refreshAccountEntitlementRef.current = refreshAccountEntitlement;
+  // Store hooks verify their own provider. Access decisions are then refreshed
+  // from the backend's all-provider resolver so one inactive store cannot hide
+  // an active Razorpay, Apple, Google Play, or administrative entitlement.
+  const onStoreEntitlementChanged = useCallback(
+    () => refreshAccountEntitlement(),
+    [refreshAccountEntitlement],
+  );
   const appleSubscription = useAppleSubscriptions({
     session: nativeSession,
     user,
-    onEntitlementChanged: mergeStoreEntitlement,
+    onEntitlementChanged: onStoreEntitlementChanged,
   });
   const googlePlaySubscription = useGooglePlaySubscriptions({
     session: nativeSession,
     user,
-    onEntitlementChanged: mergeStoreEntitlement,
+    onEntitlementChanged: onStoreEntitlementChanged,
   });
-  const storeSubscription = Platform.OS === "android" ? googlePlaySubscription : appleSubscription;
+  const storeSubscription = {
+    ...(Platform.OS === "android" ? googlePlaySubscription : appleSubscription),
+    // Refresh all billing providers so web/manual memberships are included too.
+    refreshAccess: refreshAccountEntitlement,
+  };
   const [mainScreen, setMainScreen] = useState("home");
   const [legalPage, setLegalPage] = useState(null);
   const [selectedCourse, setSelectedCourse] = useState(null);
-  const [courseDetailLoading, setCourseDetailLoading] = useState(false);
-  const [courseDetailError, setCourseDetailError] = useState("");
-  const courseOpenRequestRef = useRef(0);
-  const courseOpenIntentRef = useRef(null);
-  const courseCatalogScrollOffsetRef = useRef(0);
-  const courseLessonListOffsetsRef = useRef(new Map());
+  const [aiActiveCourseHint, setAiActiveCourseHint] = useState(null);
   const [startIndex, setStartIndex] = useState(null);
   const [initialTime, setInitialTime] = useState(0);
   const [preloadedVideos, setPreloadedVideos] = useState(null);
   const [isPreviewOnly, setIsPreviewOnly] = useState(false);
+  const [courseOpenStatus, setCourseOpenStatus] = useState({ key: "", loading: false, error: "" });
+  const courseOpenRequestRef = useRef(0);
+  const courseOpenRetryRef = useRef(null);
   const [downloads, setDownloads] = useState({});
   const downloadsRef = useRef({});
   const downloadStorageReady = useRef(null);
+  const downloadScopeRef = useRef(null);
+  const downloadJobsRef = useRef(new Map());
   const [downloadsRefreshing, setDownloadsRefreshing] = useState(false);
   const [aiRobotId, setAiRobotId] = useState(null);
   const [showAppUpgrade, setShowAppUpgrade] = useState(false);
@@ -10980,20 +12308,84 @@ function AppContent() {
   const [courseAiTarget, setCourseAiTarget] = useState(null);
   const [wishlist, setWishlist] = useState([]);
   const [courseProgress, setCourseProgress] = useState({});
+  const progressSaveQueueRef = useRef(null);
+  const [progressSaveStatus, setProgressSaveStatus] = useState(null);
+  useEffect(() => {
+    const ownerId = user?._id;
+    const ownerSessionId = user?.sessionId;
+    setProgressSaveStatus(null);
+    if (!ownerId || !ownerSessionId) { progressSaveQueueRef.current = null; return; }
+    const queue = createProgressSaveQueue({
+      isCurrent: () => userRef.current?._id === ownerId && userRef.current?.sessionId === ownerSessionId,
+      onChange: status => setProgressSaveStatus({ ...status, ownerId, ownerSessionId }),
+    });
+    progressSaveQueueRef.current = queue;
+    return () => { queue.dispose(); };
+  }, [user?._id, user?.sessionId]);
+  const [navSearchCourses, setNavSearchCourses] = useState(() => homeCatalogCourses || []);
   const [certificates, setCertificates] = useState([]);
   const [certModal, setCertModal] = useState(null);
   const [profileRefreshing, setProfileRefreshing] = useState(false);
-  const routeOriginRef = useRef(null);
-  const captureRouteOrigin = useCallback(event => {
-    const pageX = Number(event?.nativeEvent?.pageX);
-    const pageY = Number(event?.nativeEvent?.pageY);
-    if (!Number.isFinite(pageX) || !Number.isFinite(pageY)) return;
-    routeOriginRef.current = { x: pageX, y: pageY, capturedAt: Date.now() };
+  const routeHistoryRef = useRef([]);
+  const courseReturnRouteRef = useRef(null);
+  const currentRouteRef = useRef(null);
+  const restoringRouteRef = useRef(false);
+  const globalBackGestureRef = useRef(null);
+  const courseBackLayerRef = useRef(null);
+  const playerBackLayerRef = useRef(null);
+  const [canGoBack, setCanGoBack] = useState(false);
+  const appLinkOpeningRef = useRef("");
+  useEffect(() => {
+    if (Platform.OS !== "android") return undefined;
+    let mounted = true;
+    const acceptIncomingUrl = rawUrl => {
+      if (!mounted) return;
+      const target = parseSkillomateAppLink(rawUrl);
+      if (!target) return;
+      setPendingAppLink(current => (
+        current?.courseId === target.courseId && current?.videoId === target.videoId
+          ? current
+          : target
+      ));
+    };
+    Linking.getInitialURL().then(acceptIncomingUrl).catch(() => {});
+    const subscription = Linking.addEventListener("url", event => acceptIncomingUrl(event?.url));
+    return () => {
+      mounted = false;
+      subscription.remove();
+    };
   }, []);
-  const getRecentRouteOrigin = useCallback(() => {
-    const captured = routeOriginRef.current;
-    return captured && Date.now() - captured.capturedAt <= 1800 ? captured : null;
+  useEffect(() => {
+    if (user) return;
+    courseReturnRouteRef.current = null;
+    routeHistoryRef.current = [];
+    currentRouteRef.current = null;
+    restoringRouteRef.current = false;
+    setCanGoBack(false);
+  }, [user]);
+  const changeTheme = useCallback((mode) => {
+    const nextMode = normalizeThemeMode(mode);
+    applyAppTheme(nextMode, systemScheme);
+    setThemeMode(nextMode);
+    setThemeVersion(version => version + 1);
+    AsyncStorage.setItem(THEME_STORAGE_KEY, nextMode).catch(() => {});
+  }, [systemScheme]);
+  useEffect(() => {
+    let mounted = true;
+    AsyncStorage.getItem(THEME_STORAGE_KEY).then(savedMode => {
+      if (!mounted) return;
+      const nextMode = normalizeThemeMode(savedMode);
+      applyAppTheme(nextMode, systemScheme);
+      setThemeMode(nextMode);
+      setThemeVersion(version => version + 1);
+    }).catch(() => {});
+    return () => { mounted = false; };
   }, []);
+  useEffect(() => {
+    if (themeMode !== "system") return;
+    applyAppTheme(themeMode, systemScheme);
+    setThemeVersion(version => version + 1);
+  }, [systemScheme, themeMode]);
   const openLegalPage = useCallback(page => {
     if (page === "privacy") {
       openSafeExternalUrl("https://skillomate.in/privacy", "legal");
@@ -11013,6 +12405,10 @@ function AppContent() {
   const openSubscriptionPrivacy = useCallback(() => openLegalPage("privacy"), [openLegalPage]);
 
   const currentUserHasCourseAccess = hasCourseAccess(user);
+  useEffect(() => {
+    if (!user?._id || !user?.sessionId) return;
+    refreshAccountEntitlement().catch(() => {});
+  }, [refreshAccountEntitlement, user?._id, user?.sessionId]);
   useEffect(() => {
     const currentUserId = user?._id || user?.id;
     if (!currentUserId) {
@@ -11078,6 +12474,21 @@ function AppContent() {
   const [otpSent, setOtpSent] = useState(false);
   const [signupToken, setSignupToken] = useState("");
   const [otpLoading, setOtpLoading] = useState(false);
+  const otpRequestInFlight = useRef(false);
+  const otpRequestGeneration = useRef(0);
+  const invalidateOtpRequest = useCallback(() => {
+    otpRequestGeneration.current += 1;
+    otpRequestInFlight.current = false;
+    setOtpLoading(false);
+  }, []);
+  useEffect(() => {
+    invalidateOtpRequest();
+    return () => {
+      otpRequestGeneration.current += 1;
+      otpRequestInFlight.current = false;
+    };
+  }, [screen, mobile, user?._id, user?.sessionId, invalidateOtpRequest]);
+  const [otpNotice, setOtpNotice] = useState("");
   const [signupFullName, setSignupFullName] = useState("");
   const [signupPassword, setSignupPassword] = useState("");
   const [signupGender, setSignupGender] = useState("");
@@ -11089,11 +12500,11 @@ function AppContent() {
   const navigateRootTab = useCallback((targetTab, options = {}) => {
     if (targetTab === "profile") {
       if (options.validateOnly) return true;
+      courseReturnRouteRef.current = null;
       courseOpenRequestRef.current += 1;
-      setCourseDetailLoading(false);
-      setCourseDetailError("");
       setShowAppUpgrade(false);
       setSelectedCourse(null);
+      setCourseOpenStatus({ key: "", loading: false, error: "" });
       setStartIndex(null);
       setInitialTime(0);
       setPreloadedVideos(null);
@@ -11103,17 +12514,17 @@ function AppContent() {
       return true;
     }
     if (!ROOT_TAB_ORDER.includes(targetTab)) return false;
-    if (targetTab === "downloads" && !hasCourseAccess(userRef.current)) {
+    if (targetTab === "downloads" && userRef.current && !hasCourseAccess(userRef.current)) {
       if (!options.validateOnly) setShowAppUpgrade(true);
       return false;
     }
     if (options.validateOnly) return true;
-
+    courseReturnRouteRef.current = null;
     courseOpenRequestRef.current += 1;
-    setCourseDetailLoading(false);
-    setCourseDetailError("");
+
     setShowAppUpgrade(false);
     setSelectedCourse(null);
+    setCourseOpenStatus({ key: "", loading: false, error: "" });
     setStartIndex(null);
     setInitialTime(0);
     setPreloadedVideos(null);
@@ -11137,31 +12548,34 @@ function AppContent() {
   }, [nativeSession, setUser]);
 
   useEffect(() => {
-    let active = true;
-    const applyWarmCatalog = courses => {
-      if (!active) return;
-      const course = selectHomeCatalogCourse(courses);
-      if (!course) return;
-      homeCatalogCourse = course;
-      prefetchHomeCourseThumbnails(course);
-    };
-
-    readCatalogCache(AsyncStorage, TOP_COURSES_CACHE_KEY)
-      .then(cached => applyWarmCatalog(cached?.courses || []))
-      .catch(() => {});
-    fetchCourseCatalog(TOP_COURSES_CACHE_KEY, "/api/courses?summary=home")
-      .then(applyWarmCatalog)
-      .catch(() => {});
-
-    return () => { active = false; };
-  }, []);
-
-  useEffect(() => {
     nativeSession.restore().then(async stored => {
       if (stored) await refreshUser(stored._id, stored, stored.sessionId);
     }).catch(() => {}).finally(() => setIsRestoring(false));
     AsyncStorage.getItem(AI_AVATAR_STORAGE_KEY).then(v => { if (v) setAiRobotId(v); }).catch(() => {});
   }, [nativeSession, refreshUser]);
+
+  useEffect(() => {
+    if (!user?._id || !user?.sessionId) return undefined;
+    let disposed = false;
+    const recordMobileSession = () => {
+      if (disposed || AppState.currentState === "background") return;
+      nativeSession.requestJson("/api/sessions/ping", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(mobileSessionMetadata()),
+      }).catch(() => {});
+    };
+    recordMobileSession();
+    const timer = setInterval(recordMobileSession, 60000);
+    const subscription = AppState.addEventListener("change", state => {
+      if (state === "active") recordMobileSession();
+    });
+    return () => {
+      disposed = true;
+      clearInterval(timer);
+      subscription.remove();
+    };
+  }, [nativeSession, user?._id, user?.sessionId]);
 
   // Check independently of WebSocket support so a replaced login stops playback.
   useEffect(() => {
@@ -11174,7 +12588,7 @@ function AppContent() {
       if (pending || disposed || AppState.currentState === "background") return;
       pending = true;
       try {
-        await nativeSession.requestJson(`/api/auth/validate/${encodeURIComponent(id)}`);
+        await refreshUser(id, null, sid);
       } catch (error) {
         if (disposed || error?.code !== "SESSION_EXPIRED" || userRef.current?.sessionId !== sid) return;
         setLoginError("Your account is logged in on a different device.");
@@ -11184,7 +12598,7 @@ function AppContent() {
       }
     }
     validateSession();
-    const timer = setInterval(validateSession, 15000);
+    const timer = setInterval(validateSession, SESSION_VALIDATION_INTERVAL_MS);
     const subscription = AppState.addEventListener("change", state => {
       if (state === "active") validateSession();
     });
@@ -11193,113 +12607,279 @@ function AppContent() {
       clearInterval(timer);
       subscription.remove();
     };
-  }, [nativeSession, setUser, user?._id, user?.sessionId]);
+  }, [refreshUser, user?._id, user?.sessionId]);
 
   useEffect(() => { downloadsRef.current = downloads; }, [downloads]);
 
 
 
-  // Migrate old document downloads and discard entries evicted from temporary storage.
+  // Ownerless legacy records cannot safely be assigned to the next signed-in user.
   useEffect(() => {
-    let mounted = true;
-    const ready = prepareTemporaryDownloads(FileSystem, AsyncStorage);
+    downloadScopeRef.current?.cancel();
+    downloadsRef.current = {};
+    setDownloads({});
+    setDownloadsRefreshing(false);
+    const accountId = user?._id;
+    const sessionId = user?.sessionId;
+    const scope = createAccountDownloadScope({ user, fs: FileSystem, storage: AsyncStorage,
+      isCurrent: () => userRef.current?._id === accountId && userRef.current?.sessionId === sessionId });
+    downloadScopeRef.current = scope;
+    if (!scope) { downloadStorageReady.current = null; return; }
+    const ready = prepareTemporaryDownloads(scope.fs, scope.storage);
     downloadStorageReady.current = ready;
     ready.then(verified => {
-      if (!mounted) return;
+      if (!scope.active()) return;
       downloadsRef.current = verified;
       setDownloads(DEV_UI_QA_ENABLED ? { ...UI_QA_DOWNLOADS, ...verified } : verified);
     }).catch(() => {
-      if (mounted && DEV_UI_QA_ENABLED) setDownloads(UI_QA_DOWNLOADS);
+      if (scope.active() && DEV_UI_QA_ENABLED) setDownloads(UI_QA_DOWNLOADS);
     });
-    return () => { mounted = false; };
-  }, []);
+    return () => { scope.cancel(); };
+  }, [user?._id, user?.sessionId]);
 
   const refreshDownloads = useCallback(async () => {
+    const scope = downloadScopeRef.current;
+    if (!scope?.active()) return;
     setDownloadsRefreshing(true);
     try {
-      const verified = await prepareTemporaryDownloads(FileSystem, AsyncStorage);
-      downloadsRef.current = verified;
-      setDownloads(DEV_UI_QA_ENABLED ? { ...UI_QA_DOWNLOADS, ...verified } : verified);
+      const verified = await prepareTemporaryDownloads(scope.fs, scope.storage);
+      if (!scope.active()) return;
+      setDownloads(previous => {
+        if (!scope.active()) return previous;
+        const pending = Object.fromEntries(Object.entries(previous).filter(([, item]) => item.status !== "done"));
+        const next = { ...(DEV_UI_QA_ENABLED ? UI_QA_DOWNLOADS : {}), ...verified, ...pending };
+        downloadsRef.current = next;
+        return next;
+      });
     } catch {
-      if (DEV_UI_QA_ENABLED) setDownloads(previous => ({ ...UI_QA_DOWNLOADS, ...(previous || {}) }));
+      if (scope.active() && DEV_UI_QA_ENABLED) setDownloads(previous => ({ ...UI_QA_DOWNLOADS, ...(previous || {}) }));
     } finally {
-      setDownloadsRefreshing(false);
+      if (scope.active()) setDownloadsRefreshing(false);
     }
   }, []);
 
-  const startDownload = useCallback(async (video, courseId, courseTitle) => {
+  const startDownload = useCallback(async (video, courseId, courseTitle, videoIndex = 0) => {
     const u = userRef.current;
+    const accountScope = downloadScopeRef.current;
+    if (!u?._id) { setMainScreen("downloads"); return; }
+    if (!hasCourseAccess(u)) { setShowAppUpgrade(true); return; }
+    if (!accountScope?.active()) return;
+    const downloadId = getDownloadId(video, videoIndex, courseId);
+    const downloadKind = getProtectedCourseDownloadKind(video, courseId);
     const guid = getBunnyGuid(video);
     const libraryId = getBunnyLibraryId(video);
-    if (!guid || !u?._id || !u?.sessionId) return;
-    let filePath;
-    try {
-      await downloadStorageReady.current;
-      filePath = downloadPath(FileSystem, guid);
-      await FileSystem.makeDirectoryAsync(DOWNLOADS_DIR, { intermediates: true });
-    } catch {
-      Alert.alert("Download unavailable", "Temporary storage could not be prepared. Restart the app and try again.");
+    const nativeVideoUrl = getNativeVideoUrl(video, "");
+    const protectedCloudfront = downloadKind === "hls" && (
+      video.provider === "aws_cloudfront" ||
+      video.sourceType === "aws_cloudfront" ||
+      (courseId && (video?._id || video?.id || video?.videoId) && !nativeVideoUrl)
+    );
+    if (!downloadId || !downloadKind || !u?._id || !u?.sessionId) {
+      Alert.alert("Download unavailable", "This lesson is not available for offline download.");
       return;
     }
-    const current = downloadsRef.current[guid];
-    if (current?.status === "downloading") return;
-    if (current?.status === "done" && (await FileSystem.getInfoAsync(filePath)).exists) return;
-    const meta = { title: video.title || "Video", courseId: courseId || "", courseTitle: courseTitle || "", bunnyGuid: guid, bunnyLibraryId: libraryId, videoId: String(video._id || guid) };
-
-    setDownloads(prev => ({ ...prev, [guid]: { status: "downloading", progress: 0, path: filePath, ...meta } }));
+    const jobKey = `${accountScope.root}:${downloadId}`;
+    if (downloadJobsRef.current.has(jobKey)) return;
+    const scope = accountScope.fork();
+    const FileSystem = scope.fs;
+    const AsyncStorage = scope.storage;
+    const session = scope.session(nativeSession);
+    let finish;
+    const job = { accountScope, scope, finished: new Promise(resolve => { finish = resolve; }) };
+    downloadJobsRef.current.set(jobKey, job);
+    const updateDownloads = updater => {
+      if (scope.active()) setDownloads(previous => {
+        if (!scope.active()) return previous;
+        const next = updater(previous);
+        downloadsRef.current = next;
+        return next;
+      });
+    };
+    let completed = false;
     try {
-      const grant = await nativeSession.requestJson(`/api/videos/${encodeURIComponent(guid)}/download-grant`, {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ courseId }),
-      });
-      if (!grant?.downloadUrl) throw new Error("The download authorization response was invalid.");
-      const url = `${API_BASE}${grant.downloadUrl}`;
-      const dl = FileSystem.createDownloadResumable(url, filePath, {}, ({ totalBytesWritten, totalBytesExpectedToWrite }) => {
-        const pct = totalBytesExpectedToWrite > 0 ? totalBytesWritten / totalBytesExpectedToWrite : 0;
-        setDownloads(prev => ({ ...prev, [guid]: { ...prev[guid], progress: pct } }));
-      });
-      const result = await dl.downloadAsync();
-      if (result?.status === 200) {
-        const stat = await FileSystem.getInfoAsync(result.uri).catch(() => ({}));
-        const info = { status: "done", path: result.uri, progress: 1, size: stat.size || 0, downloadedAt: new Date().toISOString(), ...meta };
+      let filePath;
+      let targetDir;
+      try {
+        await downloadStorageReady.current;
+        targetDir = downloadDir(FileSystem, downloadId);
+        filePath = downloadKind === "hls" && !protectedCloudfront ? downloadManifestPath(FileSystem, downloadId) : downloadPath(FileSystem, downloadId);
+        await FileSystem.makeDirectoryAsync(targetDir, { intermediates: true });
+      } catch {
+        if (!scope.active()) return;
+        Alert.alert("Download unavailable", "Temporary storage could not be prepared. Restart the app and try again.");
+        return;
+      }
+      const current = downloadsRef.current[downloadId];
+      if (current?.status === "downloading") { completed = true; return; }
+      if (current?.status === "done" && !(protectedCloudfront && current.kind === "hls") && (await FileSystem.getInfoAsync(filePath).catch(() => ({}))).exists) { completed = true; return; }
+      if (!scope.active()) return;
+      let meta = {
+        id: downloadId,
+        kind: downloadKind === "hls" && !protectedCloudfront ? "hls" : "mp4",
+        title: video.title || "Video",
+        courseId: courseId || "",
+        courseTitle: courseTitle || "",
+        bunnyGuid: guid,
+        bunnyLibraryId: libraryId,
+        videoId: String(video._id || video.id || video.videoId || guid || downloadId),
+        provider: video.provider || video.sourceType || "",
+        videoUrl: video.videoUrl || video.streamUrl || "",
+        thumbnailUrl: getHomeLessonThumbnailUrl(video, { _id: courseId, title: courseTitle }),
+      };
+
+      updateDownloads(prev => ({ ...prev, [downloadId]: { status: "downloading", phase: "preparing", progressKnown: false, progress: 0, path: filePath, ...meta } }));
+      try {
+        let hlsValidation = null;
+        if (protectedCloudfront) {
+          const protectedVideoId = video?._id || video?.id || video?.videoId;
+          if (!courseId || !protectedVideoId) throw new Error("Download authorization unavailable.");
+          meta = { ...meta, kind: "mp4", offlineFormatVersion: 5 };
+          updateDownloads(prev => ({ ...prev, [downloadId]: { ...prev[downloadId], ...meta } }));
+          await FileSystem.deleteAsync(downloadManifestPath(FileSystem, downloadId), { idempotent: true }).catch(() => {});
+          await FileSystem.deleteAsync(filePath, { idempotent: true }).catch(() => {});
+          try {
+            const grant = await requestPreparedCloudfrontDownload({ session, courseId, videoId: protectedVideoId });
+            const url = /^https?:\/\//i.test(grant.downloadUrl) ? grant.downloadUrl : `${API_BASE}${grant.downloadUrl}`;
+            const dl = FileSystem.createDownloadResumable(url, filePath, {}, ({ totalBytesWritten, totalBytesExpectedToWrite }) => {
+              const pct = totalBytesExpectedToWrite > 0 ? totalBytesWritten / totalBytesExpectedToWrite : 0;
+              updateDownloads(prev => ({ ...prev, [downloadId]: { ...prev[downloadId], phase: "transferring", progressKnown: totalBytesExpectedToWrite > 0, bytesWritten: totalBytesWritten, totalBytes: Math.max(0, totalBytesExpectedToWrite || 0), progress: pct } }));
+            });
+            updateDownloads(prev => ({ ...prev, [downloadId]: { ...prev[downloadId], phase: "transferring", progressKnown: false } }));
+            const result = await dl.downloadAsync();
+            if (result?.status !== 200) throw Object.assign(new Error("Download failed"), { status: result?.status });
+          } catch (error) {
+            if (Platform.OS !== "ios" || !canFallbackToCloudFrontHlsDownload(error)) throw error;
+            filePath = downloadManifestPath(FileSystem, downloadId);
+            meta = { ...meta, kind: "hls", offlineFormatVersion: 4 };
+            updateDownloads(prev => ({ ...prev, [downloadId]: { ...prev[downloadId], path: filePath, progress: 0, ...meta } }));
+            await FileSystem.deleteAsync(downloadPath(FileSystem, downloadId), { idempotent: true }).catch(() => {});
+            const lease = await fetchPlaybackLease({ courseId, video: { ...video, _id: protectedVideoId }, user: u, signal: scope.signal });
+            hlsValidation = await downloadHlsToAppCache({
+              scope,
+              hlsUrl: lease.hlsUrl,
+              targetDir,
+              manifestPath: filePath,
+              onProgress: pct => updateDownloads(prev => ({ ...prev, [downloadId]: { ...prev[downloadId], phase: "transferring", progressKnown: true, progress: pct } })),
+            });
+          }
+        } else if (downloadKind === "bunny") {
+          const grant = await session.requestJson(`/api/videos/${encodeURIComponent(guid)}/download-grant`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ courseId }),
+          });
+          if (!grant?.downloadUrl) throw new Error("The download authorization response was invalid.");
+          const url = `${API_BASE}${grant.downloadUrl}`;
+          const dl = FileSystem.createDownloadResumable(url, filePath, {}, ({ totalBytesWritten, totalBytesExpectedToWrite }) => {
+            const pct = totalBytesExpectedToWrite > 0 ? totalBytesWritten / totalBytesExpectedToWrite : 0;
+            updateDownloads(prev => ({ ...prev, [downloadId]: { ...prev[downloadId], phase: "transferring", progressKnown: totalBytesExpectedToWrite > 0, bytesWritten: totalBytesWritten, totalBytes: Math.max(0, totalBytesExpectedToWrite || 0), progress: pct } }));
+          });
+          updateDownloads(prev => ({ ...prev, [downloadId]: { ...prev[downloadId], phase: "transferring", progressKnown: false } }));
+          const result = await dl.downloadAsync();
+          if (result?.status !== 200) throw Object.assign(new Error("Download failed"), { status: result?.status });
+        } else if (downloadKind === "direct") {
+          const rawUrl = String(video.videoUrl || video.streamUrl || "").trim();
+          const url = /^https?:\/\//i.test(rawUrl) ? rawUrl : `${API_BASE}${rawUrl.startsWith("/") ? "" : "/"}${rawUrl}`;
+          const dl = FileSystem.createDownloadResumable(url, filePath, {}, ({ totalBytesWritten, totalBytesExpectedToWrite }) => {
+            const pct = totalBytesExpectedToWrite > 0 ? totalBytesWritten / totalBytesExpectedToWrite : 0;
+            updateDownloads(prev => ({ ...prev, [downloadId]: { ...prev[downloadId], phase: "transferring", progressKnown: totalBytesExpectedToWrite > 0, bytesWritten: totalBytesWritten, totalBytes: Math.max(0, totalBytesExpectedToWrite || 0), progress: pct } }));
+          });
+          updateDownloads(prev => ({ ...prev, [downloadId]: { ...prev[downloadId], phase: "transferring", progressKnown: false } }));
+          const result = await dl.downloadAsync();
+          if (result?.status !== 200) throw Object.assign(new Error("Download failed"), { status: result?.status });
+        } else if (downloadKind === "hls") {
+          const hlsUrl = nativeVideoUrl;
+          if (!hlsUrl) throw new Error("Playback download URL unavailable.");
+          hlsValidation = await downloadHlsToAppCache({
+            scope,
+            hlsUrl,
+            targetDir,
+            manifestPath: filePath,
+            onProgress: pct => updateDownloads(prev => ({ ...prev, [downloadId]: { ...prev[downloadId], phase: "transferring", progressKnown: true, progress: pct } })),
+          });
+        } else {
+          throw new Error("Unsupported download source.");
+        }
+        updateDownloads(prev => ({ ...prev, [downloadId]: { ...prev[downloadId], phase: "finalizing" } }));
+        const stat = await FileSystem.getInfoAsync(filePath).catch(() => ({}));
+        if (meta.kind === "hls") {
+          hlsValidation = hlsValidation || await validateHlsDownloadBundle(FileSystem, filePath);
+        }
+        if (meta.kind !== "hls" && (!stat.exists || Number(stat.size || 0) <= 0)) {
+          throw new Error("Incomplete video download.");
+        }
+        if (protectedCloudfront && meta.kind === "mp4" && (!stat.exists || Number(stat.size || 0) < 1024 * 1024)) {
+          await FileSystem.deleteAsync(filePath, { idempotent: true }).catch(() => {});
+          throw new Error("Incomplete video download.");
+        }
+        const info = { status: "done", path: filePath, playbackPath: hlsValidation?.playbackPath || "", progress: 1, size: hlsValidation?.totalBytes || stat.size || 0, downloadedAt: new Date().toISOString(), ...meta };
+        scope.check();
+        completed = true;
         // Save from state — avoids race condition when multiple downloads finish simultaneously
-        setDownloads(prev => {
-          const next = { ...prev, [guid]: info };
+        updateDownloads(prev => {
+          const next = { ...prev, [downloadId]: info };
           const toSave = Object.fromEntries(Object.entries(next).filter(([, v]) => v.status === "done"));
           AsyncStorage.setItem(DOWNLOADS_STORAGE_KEY, JSON.stringify(toSave)).catch(() => {});
           return next;
         });
-        Alert.alert("Downloaded", "Video saved in temporary app storage for offline viewing. Your device may clear it to free space.");
-      } else {
-        const errorMessage = getDownloadFailureMessage(null, result?.status);
-        setDownloads(prev => ({ ...prev, [guid]: { status: "error", progress: 0, errorMessage, ...meta } }));
+      } catch (e) {
+        if (!scope.active()) return;
+        console.warn("[download] failed", {
+          downloadId,
+          courseId,
+          videoId: meta.videoId,
+          kind: meta.kind,
+          status: e?.status,
+          message: e?.message || String(e),
+        });
+        const errorMessage = getDownloadFailureMessage(e, e?.status);
+        updateDownloads(prev => ({ ...prev, [downloadId]: { status: "error", progress: 0, errorMessage, ...meta } }));
         Alert.alert("Download failed", errorMessage);
       }
-    } catch (e) {
-      const errorMessage = getDownloadFailureMessage(e);
-      setDownloads(prev => ({ ...prev, [guid]: { status: "error", progress: 0, errorMessage, ...meta } }));
-      Alert.alert("Download failed", errorMessage);
+    } finally {
+      if (!completed) await scope.cleanup();
+      scope.release();
+      if (downloadJobsRef.current.get(jobKey) === job) downloadJobsRef.current.delete(jobKey);
+      finish();
     }
   }, [nativeSession]);
 
   const retryDownload = useCallback((item) => {
-    if (!item?.bunnyGuid || item.status !== "error") return;
+    if (!item?.id || item.status !== "error") return;
     startDownload({
-      _id: item.videoId || item.bunnyGuid,
+      _id: item.videoId || item.bunnyGuid || item.id,
       bunnyGuid: item.bunnyGuid,
       bunnyLibraryId: item.bunnyLibraryId || "",
+      provider: item.provider,
+      videoUrl: item.videoUrl,
       title: item.title || "Video",
     }, item.courseId || "", item.courseTitle || "");
   }, [startDownload]);
 
-  const deleteDownload = useCallback(async (guid) => {
-    await FileSystem.deleteAsync(downloadPath(FileSystem, guid), { idempotent: true }).catch(() => {});
+  const deleteDownload = useCallback(async (downloadId) => {
+    const scope = downloadScopeRef.current;
+    if (!scope?.active()) return;
+    const job = downloadJobsRef.current.get(`${scope.root}:${downloadId}`);
+    if (job?.accountScope === scope) {
+      setDownloads(previous => {
+        if (!scope.active() || !previous[downloadId]) return previous;
+        const next = { ...previous, [downloadId]: { ...previous[downloadId], phase: "cancelling" } };
+        downloadsRef.current = next;
+        return next;
+      });
+      await job.scope.cancel();
+      await job.finished;
+    }
+    if (!scope.active()) return;
+    if (!job) await scope.fs.deleteAsync(downloadDir(scope.fs, downloadId), { idempotent: true }).catch(() => {});
+    if (!scope.active()) return;
     setDownloads(prev => {
+      if (!scope.active()) return prev;
       const next = { ...prev };
-      delete next[guid];
+      delete next[downloadId];
+      downloadsRef.current = next;
       const toSave = Object.fromEntries(Object.entries(next).filter(([, v]) => v.status === "done"));
-      AsyncStorage.setItem(DOWNLOADS_STORAGE_KEY, JSON.stringify(toSave)).catch(() => {});
+      scope.storage.setItem(DOWNLOADS_STORAGE_KEY, JSON.stringify(toSave)).catch(() => {});
       return next;
     });
   }, []);
@@ -11367,83 +12947,278 @@ function AppContent() {
     setPreloadedVideos(Array.isArray(selectedCourse?.videos) ? selectedCourse.videos : null);
   }, [isPreviewOnly, selectedCourse, loadCourseProgress]);
 
-  const closeCourse = useCallback(() => {
+  const currentRoute = useMemo(() => {
+    if (legalPage) {
+      return {
+        key: `legal:${user ? "app" : "auth"}:${legalPage}`,
+        legalPage,
+        mainScreen,
+        selectedCourse,
+        startIndex,
+        initialTime,
+        preloadedVideos,
+        isPreviewOnly,
+        courseAiTarget,
+      };
+    }
+    if (!user && showAuth) {
+      return {
+        key: `auth:${screen}:${otpSent ? "otp" : "base"}:${resetVisible ? resetStep : "no-reset"}`,
+        authScreen: screen,
+        otpSent,
+        resetVisible,
+        resetStep,
+      };
+    }
+    if (courseAiTarget) {
+      return {
+        key: `course-ai:${courseAiTarget?._id || courseAiTarget?.id || courseAiTarget?.title || "course"}`,
+        mainScreen,
+        selectedCourse,
+        startIndex,
+        initialTime,
+        preloadedVideos,
+        isPreviewOnly,
+        courseAiTarget,
+      };
+    }
+    if (mainScreen === "courses" && selectedCourse && startIndex !== null) {
+      return {
+        key: `player:${selectedCourse?._id || selectedCourse?.id || selectedCourse?.title || "course"}:${startIndex}`,
+        mainScreen,
+        selectedCourse,
+        startIndex,
+        initialTime,
+        preloadedVideos,
+        isPreviewOnly,
+      };
+    }
+    if (mainScreen === "courses" && selectedCourse) {
+      return {
+        key: `course:${selectedCourse?._id || selectedCourse?.id || selectedCourse?.title || "course"}`,
+        mainScreen,
+        selectedCourse,
+        startIndex: null,
+        initialTime: 0,
+        preloadedVideos,
+        isPreviewOnly,
+      };
+    }
+    return {
+      key: `main:${mainScreen}`,
+      mainScreen,
+      selectedCourse: null,
+      startIndex: null,
+      initialTime: 0,
+      preloadedVideos: null,
+      isPreviewOnly: false,
+      courseAiTarget: null,
+    };
+  }, [
+    courseAiTarget,
+    initialTime,
+    isPreviewOnly,
+    legalPage,
+    mainScreen,
+    otpSent,
+    preloadedVideos,
+    resetStep,
+    resetVisible,
+    screen,
+    showAuth,
+    selectedCourse,
+    startIndex,
+    user,
+  ]);
+
+  useEffect(() => {
+    const previousRoute = currentRouteRef.current;
+    if (restoringRouteRef.current) {
+      restoringRouteRef.current = false;
+      currentRouteRef.current = currentRoute;
+      setCanGoBack(routeHistoryRef.current.length > 0);
+      return;
+    }
+    if (previousRoute && previousRoute.key !== currentRoute.key) {
+      routeHistoryRef.current = [
+        ...routeHistoryRef.current.filter(route => route.key !== previousRoute.key),
+        previousRoute,
+      ].slice(-24);
+    }
+    currentRouteRef.current = currentRoute;
+    setCanGoBack(routeHistoryRef.current.length > 0);
+  }, [currentRoute]);
+
+  const restoreRoute = useCallback((route) => {
+    if (!route) return false;
+    invalidateOtpRequest();
     courseOpenRequestRef.current += 1;
-    setCourseDetailLoading(false);
-    setCourseDetailError("");
-    loadCourseProgress();
-    setStartIndex(null);
+    restoringRouteRef.current = true;
+    setShowProblemReport(false);
+    setShowAppUpgrade(false);
+    setCertModal(null);
+    setLegalPage(route.legalPage || null);
+
+    if (route.authScreen && !userRef.current) {
+      setShowAuth(true);
+      setScreen(route.authScreen);
+      if (!route.otpSent) {
+        setOtpNotice("");
+        setOtpSent(false);
+        setOtp("");
+        setSignupToken("");
+        setSignupError("");
+      }
+      if (!route.resetVisible) closePasswordReset();
+      return true;
+    }
+
+    setShowAuth(false);
+    setCourseAiTarget(route.courseAiTarget || null);
+    setSelectedCourse(route.selectedCourse || null);
+    setStartIndex(route.startIndex ?? null);
+    setInitialTime(route.initialTime || 0);
+    setPreloadedVideos(route.preloadedVideos || null);
+    setIsPreviewOnly(Boolean(route.isPreviewOnly));
+    setMainScreen(route.mainScreen || "home");
+    return true;
+  }, [invalidateOtpRequest]);
+
+  const resetToHomeFromBack = useCallback(() => {
+    setShowAppUpgrade(false);
+    setCourseAiTarget(null);
+    setCertModal(null);
+    setLegalPage(null);
     setSelectedCourse(null);
+    setCourseOpenStatus({ key: "", loading: false, error: "" });
+    setStartIndex(null);
+    setInitialTime(0);
+    setPreloadedVideos(null);
+    setIsPreviewOnly(false);
+    routeHistoryRef.current = [];
+    currentRouteRef.current = null;
+    setCanGoBack(false);
+    loadCourseProgress();
+    setMainScreen("home");
   }, [loadCourseProgress]);
+
+  const handleAppBack = useCallback(() => {
+    invalidateOtpRequest();
+    if (showProblemReport) { setShowProblemReport(false); return true; }
+    if (certModal) { setCertModal(null); return true; }
+    if (showAppUpgrade) { setShowAppUpgrade(false); return true; }
+
+    if (mainScreen === "courses" && selectedCourse && startIndex === null && courseReturnRouteRef.current) {
+      const destination = courseReturnRouteRef.current;
+      courseReturnRouteRef.current = null;
+      const destinationIndex = routeHistoryRef.current.map(route => route.key).lastIndexOf(destination.key);
+      if (destinationIndex >= 0) routeHistoryRef.current = routeHistoryRef.current.slice(0, destinationIndex);
+      setCanGoBack(routeHistoryRef.current.length > 0);
+      setCourseOpenStatus({ key: "", loading: false, error: "" });
+      loadCourseProgress();
+      return restoreRoute(destination);
+    }
+
+    const previousRoute = routeHistoryRef.current[routeHistoryRef.current.length - 1];
+    if (previousRoute) {
+      routeHistoryRef.current = routeHistoryRef.current.slice(0, -1);
+      setCanGoBack(routeHistoryRef.current.length > 0);
+      if (restoreRoute(previousRoute)) return true;
+    }
+
+    if (legalPage) { setLegalPage(null); return true; }
+    if (!userRef.current && showAuth) {
+      if (resetVisible) { closePasswordReset(); return true; }
+      if (screen === "signup2") { setScreen("signup1"); setSignupError(""); return true; }
+      if (screen === "signup1") {
+        if (otpSent) { setOtpSent(false); setOtp(""); setOtpNotice(""); setSignupToken(""); setSignupError(""); return true; }
+        resetSignup();
+        return true;
+      }
+      setShowAuth(false);
+      return true;
+    }
+
+    if (mainScreen === "courses" && selectedCourse && startIndex !== null) {
+      backToLessons();
+      return true;
+    }
+
+    if (mainScreen === "courses" && selectedCourse) {
+      loadCourseProgress();
+      setSelectedCourse(null);
+      setCourseOpenStatus({ key: "", loading: false, error: "" });
+      setStartIndex(null);
+      setInitialTime(0);
+      setPreloadedVideos(null);
+      setIsPreviewOnly(false);
+      return true;
+    }
+
+    if (
+      courseAiTarget
+      || selectedCourse
+      || startIndex !== null
+      || mainScreen !== "home"
+    ) {
+      resetToHomeFromBack();
+      return true;
+    }
+    return true;
+  }, [
+    backToLessons,
+    invalidateOtpRequest,
+    certModal,
+    courseAiTarget,
+    legalPage,
+    loadCourseProgress,
+    mainScreen,
+    otpSent,
+    resetToHomeFromBack,
+    resetVisible,
+    restoreRoute,
+    screen,
+    selectedCourse,
+    showAppUpgrade,
+    showAuth,
+    showProblemReport,
+    startIndex,
+  ]);
 
   useEffect(() => {
     if (Platform.OS !== "android") return undefined;
     const sub = BackHandler.addEventListener("hardwareBackPress", () => {
-      if (legalPage) { setLegalPage(null); return true; }
-      if (!userRef.current) {
-        if (resetVisible) { closePasswordReset(); return true; }
-        if (screen === "signup2") { setScreen("signup1"); setSignupError(""); return true; }
-        if (screen === "signup1") {
-          if (otpSent) { setOtpSent(false); setOtp(""); setSignupToken(""); setSignupError(""); return true; }
-          resetSignup();
-          return true;
-        }
+      const focusedInput = TextInput.State?.currentlyFocusedInput?.();
+      if (focusedInput) {
+        focusedInput.blur?.();
+        Keyboard.dismiss();
         return true;
       }
-
-      if (courseAiTarget) { setCourseAiTarget(null); return true; }
-      if (certModal) { setCertModal(null); return true; }
-      if (showAppUpgrade) { setShowAppUpgrade(false); return true; }
-      if (mainScreen === "courses" && startIndex !== null) {
-        backToLessons();
-        return true;
-      }
-      if (mainScreen === "courses" && selectedCourse) {
-        courseOpenRequestRef.current += 1;
-        setCourseDetailLoading(false);
-        setCourseDetailError("");
-        loadCourseProgress();
-        setSelectedCourse(null);
-        return true;
-      }
-      if (mainScreen === "wishlist" || mainScreen === "certificates" || mainScreen === "subscription" || mainScreen === "help" || mainScreen === "terms" || mainScreen === "privacy") {
-        setMainScreen("profile");
-        return true;
-      }
-      if (mainScreen !== "home") {
-        courseOpenRequestRef.current += 1;
-        setCourseDetailLoading(false);
-        setCourseDetailError("");
-        setSelectedCourse(null);
-        setStartIndex(null);
-        setInitialTime(0);
-        setPreloadedVideos(null);
-        setIsPreviewOnly(false);
-        loadCourseProgress();
-        setMainScreen("home");
-        return true;
-      }
+      handleAppBack();
       return true;
     });
     return () => sub.remove();
-  }, [screen, otpSent, resetVisible, legalPage, courseAiTarget, certModal, showAppUpgrade, mainScreen, startIndex, selectedCourse, isPreviewOnly, loadCourseProgress, backToLessons]);
-
-  const warmCoursePlaylist = useCallback((course) => {
-    const u = userRef.current;
-    if (!hasCourseAccess(u) || !course?._id) return;
-    if (hasPlayableCourseVideos(course)) {
-      writeCoursePlaylistCache(u, course._id, course.videos);
-      return;
-    }
-    requestCoursePlaylist(nativeSession, u, course._id).catch(() => {});
-  }, [nativeSession]);
+  }, [handleAppBack]);
 
   const openCourse = useCallback(async (course, options = {}) => {
     const u = userRef.current;
-    if (!hasCourseAccess(u)) { setShowAppUpgrade(true); return; }
-    if (!course?._id) return;
-    const requestId = ++courseOpenRequestRef.current;
-    courseOpenIntentRef.current = { course, options };
+    const targetCourseId = course?._id || course?.id;
+    if (!targetCourseId) return false;
+    if (options.returnTo === "wishlist") {
+      courseReturnRouteRef.current = {
+        key: "main:wishlist", mainScreen: "wishlist", selectedCourse: null,
+        startIndex: null, initialTime: 0, preloadedVideos: null, isPreviewOnly: false,
+      };
+    } else if (!currentRouteRef.current?.selectedCourse) {
+      courseReturnRouteRef.current = null;
+    }
+    const requestId = courseOpenRequestRef.current + 1;
+    courseOpenRequestRef.current = requestId;
+    const courseKey = String(targetCourseId || course?.slug || course?.title || requestId);
+    const ownerKey = `${u?._id || "guest"}:${u?.sessionId || ""}`;
+    const isCurrentRequest = () => courseOpenRequestRef.current === requestId
+      && `${userRef.current?._id || "guest"}:${userRef.current?.sessionId || ""}` === ownerKey;
+    setAiActiveCourseHint(course);
     const prepareCourse = source => {
       const sourceVideos = sortLessons(source?.videos || []);
       const requestedIds = Array.isArray(options.videoIds) ? options.videoIds.map(String) : null;
@@ -11457,55 +13232,109 @@ function AppContent() {
         videos,
       };
     };
+    const requestedStartIndex = nextCourse => {
+      if (Number.isInteger(options.startIndex)) {
+        return options.startIndex >= 0 && options.startIndex < nextCourse.videos.length && !nextCourse.videos[options.startIndex]?.locked
+          ? options.startIndex
+          : null;
+      }
+      const requestedVideoId = String(options.videoId || "").trim();
+      if (!requestedVideoId) return null;
+      const index = nextCourse.videos.findIndex((video, videoIndex) => (
+        getVideoKey(video, videoIndex) === requestedVideoId
+      ));
+      return index >= 0 && !nextCourse.videos[index]?.locked ? index : null;
+    };
     const fixtureCourse = DEV_UI_QA_ENABLED
-      ? UI_QA_COURSES.find(item => item._id === course?._id)
+      ? UI_QA_COURSES.find(item => item._id === targetCourseId)
       : null;
-    const directCourse = fixtureCourse || (hasPlayableCourseVideos(course) ? course : null);
-    if (directCourse) writeCoursePlaylistCache(u, course._id, directCourse.videos);
-    const cachedVideos = directCourse?.videos || readCoursePlaylistCache(u, course._id);
-    const requestedStartIndex = Number.isInteger(options.startIndex) ? options.startIndex : null;
-    const immediateCourse = prepareCourse({ ...course, videos: cachedVideos || [] });
+    if (fixtureCourse || (hasCourseAccess(u) && course?.__homePlayableVideos) || (DEV_UI_QA_ENABLED && Array.isArray(course?.videos) && course.videos.length > 0)) {
+      const nextCourse = prepareCourse(fixtureCourse || course);
+      setAiActiveCourseHint(nextCourse);
+      setSelectedCourse(nextCourse);
+      setCourseOpenStatus({ key: courseKey, loading: false, error: "" });
+      setPreloadedVideos(nextCourse.videos);
+      setIsPreviewOnly(false);
+      setInitialTime(options.initialTime || 0);
+      setStartIndex(requestedStartIndex(nextCourse));
+      setMainScreen("courses");
+      return true;
+    }
 
-    setSelectedCourse(immediateCourse);
-    setPreloadedVideos(cachedVideos ? immediateCourse.videos : null);
+    const placeholderCourse = prepareCourse({ ...course, videos: [] });
+    courseOpenRetryRef.current = () => openCourse(course, options);
+    setSelectedCourse(placeholderCourse);
+    setCourseOpenStatus({ key: courseKey, loading: true, error: "" });
+    setPreloadedVideos(Array.isArray(placeholderCourse.videos) && placeholderCourse.videos.length ? placeholderCourse.videos : null);
     setIsPreviewOnly(false);
     setInitialTime(options.initialTime || 0);
-    setStartIndex(cachedVideos ? requestedStartIndex : null);
-    setCourseDetailLoading(!cachedVideos);
-    setCourseDetailError("");
+    setStartIndex(null);
     setMainScreen("courses");
-    if (cachedVideos) return;
 
     try {
-      const videos = await requestCoursePlaylist(nativeSession, u, course._id, {
-        forceRefresh: Boolean(options.forceRefresh),
+      const data = await requestCourseVideos(nativeSession, u, targetCourseId);
+      const nextCourse = prepareCourse({
+        ...course,
+        _id: targetCourseId,
+        title: course?.title || data.courseTitle || "Course",
+        videos: data.videos || [],
       });
-      if (courseOpenRequestRef.current !== requestId) return;
-      const hydratedCourse = prepareCourse({ ...course, videos });
-      setSelectedCourse(hydratedCourse);
-      setPreloadedVideos(hydratedCourse.videos);
-      setCourseDetailLoading(false);
-      setCourseDetailError("");
-      setStartIndex(requestedStartIndex);
+      if (!isCurrentRequest()) return false;
+      setAiActiveCourseHint(nextCourse);
+      setSelectedCourse(nextCourse);
+      setCourseOpenStatus({ key: courseKey, loading: false, error: "" });
+      setPreloadedVideos(nextCourse.videos.filter(video => !video.locked));
+      setIsPreviewOnly(!hasCourseAccess(u));
+      setInitialTime(options.initialTime || 0);
+      setStartIndex(requestedStartIndex(nextCourse));
+      setMainScreen("courses");
+      return true;
     } catch (e) {
-      if (courseOpenRequestRef.current !== requestId) return;
+      if (!isCurrentRequest()) return false;
       const accessMessage = String(e?.message || "");
       if (/subscription|expired|course access|entitlement/i.test(accessMessage)) {
-        setCourseDetailLoading(false);
-        setSelectedCourse(null);
+        setCourseOpenStatus({ key: courseKey, loading: false, error: accessMessage || "Course access could not be verified." });
         setShowAppUpgrade(true);
-        return;
+        return false;
       }
-      setCourseDetailLoading(false);
-      setCourseDetailError(accessMessage || "Could not load the lessons. Check your connection and retry.");
+      setCourseOpenStatus({ key: courseKey, loading: false, error: accessMessage || "Could not open course." });
+      return false;
     }
   }, [nativeSession]);
 
-  const retryCourseOpen = useCallback(() => {
-    const pending = courseOpenIntentRef.current;
-    if (!pending?.course) return;
-    openCourse(pending.course, { ...pending.options, forceRefresh: true });
-  }, [openCourse]);
+  useEffect(() => {
+    if (isRestoring || !pendingAppLink) return;
+    const target = pendingAppLink;
+    const linkKey = `${target.courseId}:${target.videoId || "course"}`;
+    if (appLinkOpeningRef.current === linkKey) return;
+    appLinkOpeningRef.current = linkKey;
+    setPendingAppLink(null);
+    openCourse(
+      { _id: target.courseId },
+      { videoId: target.videoId },
+    ).finally(() => {
+      if (appLinkOpeningRef.current === linkKey) appLinkOpeningRef.current = "";
+    });
+  }, [isRestoring, openCourse, pendingAppLink, user?._id, user?.sessionId]);
+
+  const updateNavSearchCourses = useCallback((courses = []) => {
+    const nextCourses = (Array.isArray(courses) ? courses : []).filter(course => course && !course.isMock);
+    setNavSearchCourses(previous => {
+      if (previous.length === nextCourses.length && previous.every((course, index) => (
+        String(course?._id || course?.id || course?.title || index) === String(nextCourses[index]?._id || nextCourses[index]?.id || nextCourses[index]?.title || index)
+      ))) {
+        return previous;
+      }
+      return nextCourses;
+    });
+  }, []);
+
+  const navCourseSearchReferences = useMemo(
+    () => buildCourseSearchReferences(navSearchCourses, {
+      onOpenCourse: course => openCourse(course),
+    }),
+    [navSearchCourses, openCourse]
+  );
 
   const openHeroPreview = useCallback(async (course, video, videoIndex = 0) => {
     const previewVideo = video || course?.videos?.[videoIndex] || course?.videos?.[0];
@@ -11514,10 +13343,8 @@ function AppContent() {
       return;
     }
     const previewCourse = course || { _id: "hero-preview", title: "Preview" };
-    courseOpenRequestRef.current += 1;
-    setCourseDetailLoading(false);
-    setCourseDetailError("");
     setSelectedCourse({ ...previewCourse, videos: [previewVideo] });
+    setCourseOpenStatus({ key: "", loading: false, error: "" });
     setPreloadedVideos([previewVideo]);
     setInitialTime(0);
     setStartIndex(0);
@@ -11586,6 +13413,8 @@ function AppContent() {
   const saveVideoProgress = useCallback(async (courseId, videoId, currentTime, duration) => {
     const u = userRef.current;
     if (!u?._id || !u?.sessionId || !courseId || !videoId || !duration) return;
+    const queue = progressSaveQueueRef.current;
+    if (!queue) return;
     const body = {
       courseId,
       videoId: String(videoId),
@@ -11598,7 +13427,10 @@ function AppContent() {
       } else if (data.eligibility) {
         setCourseProgress(prev => ({
           ...prev,
-          [courseId]: progressFromLearningStatus(data.eligibility, prev[courseId]),
+          [courseId]: {
+            ...progressFromLearningStatus(data.eligibility, prev[courseId]),
+            lastWatchedVideoId: String(videoId),
+          },
         }));
       }
       if (data.certificate) {
@@ -11609,32 +13441,39 @@ function AppContent() {
         });
       }
     };
-    try {
-      let data;
-      try {
-        data = await nativeSession.requestJson(`/api/learning/${encodeURIComponent(courseId)}/progress`, {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-        });
-      } catch (error) {
-        if (error?.status !== 404) throw error;
-        data = await nativeSession.requestJson("/api/user/progress/update-video", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify(body),
-        });
-      }
-      applyProgressResult(data);
-      return data;
-    } catch (_) {
-      return { error: "Offline: progress is not verified. Reconnect and replay unrecorded sections." };
-    }
+    return queue.save({
+      key: JSON.stringify([String(courseId), String(videoId)]), payload: body, onSuccess: applyProgressResult,
+      request: async payload => {
+        const assertOwner = () => {
+          if (userRef.current?._id !== u._id || userRef.current?.sessionId !== u.sessionId) {
+            throw new Error("Session changed.");
+          }
+        };
+        assertOwner();
+        let data;
+        try {
+          data = await nativeSession.requestJson(`/api/learning/${encodeURIComponent(courseId)}/progress`, {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+        } catch (error) {
+          if (error?.status !== 404) throw error;
+          assertOwner();
+          data = await nativeSession.requestJson("/api/user/progress/update-video", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(payload),
+          });
+        }
+        return data;
+      },
+    });
   }, [nativeSession]);
 
   const toggleWishlist = useCallback(async (courseId) => {
     const u = userRef.current;
-    if (!u) return;
+    if (!u) { setMainScreen("wishlist"); return; }
     // Optimistic update
     setWishlist(prev => prev.includes(courseId) ? prev.filter(id => id !== courseId) : [...prev, courseId]);
     try {
@@ -11709,7 +13548,7 @@ function AppContent() {
     if (!email.trim() || !password.trim()) { setLoginError("Please enter your mobile number and password."); return; }
     setLoginLoading(true); setLoginError("");
     try {
-      const identifier = email.replace(/\D/g, "");
+      const identifier = normalizeIndianMobileInput(email);
       if (identifier.length !== 10) {
         setLoginError("Enter the 10-digit mobile number registered to your account.");
         return;
@@ -11720,11 +13559,9 @@ function AppContent() {
       });
       if (!res.ok) {
         if (data?.code === "MOBILE_NOT_REGISTERED" || data?.code === "ACCOUNT_NOT_FOUND") {
-          const digits = identifier.replace(/\D/g, "");
-          const localMobile = digits.startsWith("91") && digits.length === 12 ? digits.slice(2) : digits;
           setLoginError("Account does not exist.");
           setSignupError("Account does not exist. Create your account to continue.");
-          setMobile(localMobile.length === 10 ? localMobile : "");
+          setMobile(identifier);
           setScreen("signup1");
           return;
         }
@@ -11736,6 +13573,7 @@ function AppContent() {
           setLoginError("Login succeeded, but the server response was incomplete.");
           return;
         }
+        setShowAuth(false); setSelectedCourse(null); setStartIndex(null); setMainScreen("home");
         setUser(authUser);
         setWishlist(authUser.wishlist || []);
         clearLoginForm();
@@ -11761,10 +13599,7 @@ function AppContent() {
   }
 
   function openPasswordReset() {
-    const loginDigits = email.replace(/\D/g, "");
-    const localMobile = loginDigits.startsWith("91") && loginDigits.length === 12
-      ? loginDigits.slice(2)
-      : loginDigits;
+    const localMobile = normalizeIndianMobileInput(email);
     setResetMobile(localMobile.length === 10 ? localMobile : "");
     setResetStep("request");
     setResetError("");
@@ -11772,7 +13607,7 @@ function AppContent() {
   }
 
   async function requestPasswordReset() {
-    const mobileNumber = resetMobile.replace(/\D/g, "");
+    const mobileNumber = normalizeIndianMobileInput(resetMobile);
     if (mobileNumber.length !== 10) {
       setResetError("Enter the 10-digit mobile number registered to your account.");
       return;
@@ -11795,6 +13630,11 @@ function AppContent() {
   }
 
   async function confirmPasswordReset() {
+    const mobileNumber = normalizeIndianMobileInput(resetMobile);
+    if (mobileNumber.length !== 10) {
+      setResetError("Enter the 10-digit mobile number registered to your account.");
+      return;
+    }
     if (!/^\d{6}$/.test(resetOtp.trim())) {
       setResetError("Enter the 6-digit reset code.");
       return;
@@ -11811,7 +13651,7 @@ function AppContent() {
     setResetError("");
     try {
       const { res, data } = await postApiJson("/api/auth/password-reset/confirm", {
-        mobileNumber: resetMobile.replace(/\D/g, ""),
+        mobileNumber,
         otp: resetOtp.trim(),
         newPassword: resetNewPassword,
       });
@@ -11829,38 +13669,57 @@ function AppContent() {
     }
   }
 
-  async function sendOtp() {
-    if (!mobile.trim() || mobile.trim().length !== 10) { setSignupError("Enter a valid 10-digit mobile number."); return; }
-    setOtpLoading(true); setSignupError("");
+  async function sendOtp({ resend = false } = {}) {
+    if (otpRequestInFlight.current || userRef.current) return;
+    const mobileNumber = normalizeIndianMobileInput(mobile);
+    if (mobileNumber.length !== 10) { setSignupError("Enter a valid 10-digit mobile number."); return; }
+    otpRequestInFlight.current = true;
+    const generation = ++otpRequestGeneration.current;
+    const isCurrent = () => generation === otpRequestGeneration.current && !userRef.current;
+    setOtpLoading(true); setSignupError(""); setOtpNotice("");
+    const confirmSent = () => {
+      setOtpSent(true);
+      setOtp("");
+      setSignupToken("");
+      setOtpNotice(resend ? "OTP resent to your mobile number. Enter the code to continue." : "OTP sent to your mobile number. Enter the code to continue.");
+    };
     if (DEV_UI_QA_ENABLED) {
       setTimeout(() => {
-        setOtpSent(true);
-        setSignupToken("");
+        if (!isCurrent()) return;
+        confirmSent();
+        otpRequestInFlight.current = false;
         setOtpLoading(false);
       }, 180);
       return;
     }
     try {
-      const mobileNumber = mobile.trim();
       const { res, data } = await postApiJson(
-        ["/api/auth/send-otp", "/api/auth/sendOtp", "/api/auth/request-otp", "/api/auth/requestOtp"],
+        [...(resend ? ["/api/auth/resend-mobile-otp"] : []), "/api/auth/send-otp", "/api/auth/sendOtp", "/api/auth/request-otp", "/api/auth/requestOtp"],
         { mobileNumber, mobile: mobileNumber, phone: mobileNumber }
       );
+      if (!isCurrent()) return;
       if (!res) {
-        setSignupError("OTP endpoint is not available on this server.");
+        setSignupError("We could not send your OTP. Please try again later.");
         return;
       }
       if (!res.ok) setSignupError(data.error || "Failed to send OTP.");
-      else { setOtpSent(true); setSignupToken(""); }
-    } catch { setSignupError("Cannot connect to server. Try again."); }
-    finally { setOtpLoading(false); }
+      else confirmSent();
+    } catch { if (isCurrent()) setSignupError("Cannot connect to server. Try again."); }
+    finally { if (isCurrent()) { otpRequestInFlight.current = false; setOtpLoading(false); } }
   }
 
   async function verifyOtp() {
+    if (otpRequestInFlight.current || userRef.current) return;
+    const mobileNumber = normalizeIndianMobileInput(mobile);
+    if (mobileNumber.length !== 10) { setSignupError("Enter a valid 10-digit mobile number."); return; }
     if (!otp.trim() || otp.trim().length !== 6) { setSignupError("Enter the 6-digit OTP."); return; }
-    setOtpLoading(true); setSignupError("");
+    otpRequestInFlight.current = true;
+    const generation = ++otpRequestGeneration.current;
+    const isCurrent = () => generation === otpRequestGeneration.current && !userRef.current;
+    setOtpLoading(true); setSignupError(""); setOtpNotice("");
     if (DEV_UI_QA_ENABLED) {
       setTimeout(() => {
+        if (!isCurrent()) return;
         if (otp.trim() === "000000") {
           setSignupToken("ui-qa-signup-token");
           setScreen("signup2");
@@ -11868,44 +13727,45 @@ function AppContent() {
         } else {
           setSignupError("Invalid OTP for UI QA. Use 000000 to continue in development mode.");
         }
+        otpRequestInFlight.current = false;
         setOtpLoading(false);
       }, 180);
       return;
     }
     try {
-      const mobileNumber = mobile.trim();
       const code = otp.trim();
       const { res, data } = await postApiJson(
         ["/api/auth/verify-otp", "/api/auth/verifyOtp", "/api/auth/verify-mobile", "/api/auth/verifyMobile"],
         { mobileNumber, mobile: mobileNumber, phone: mobileNumber, otp: code, code }
       );
+      if (!isCurrent()) return;
       if (!res) {
-        setSignupError("OTP verification endpoint is not available on this server.");
+        setSignupError("We could not verify your OTP. Please try again later.");
         return;
       }
       if (!res.ok) setSignupError(data.error || "OTP verification failed.");
       else {
         if (!data.signupToken) {
-          setSignupError("Phone verified, but the signup token was missing. Request a new code.");
+          setSignupError("We could not finish verifying your phone number. Please request a new OTP.");
           return;
         }
         setSignupToken(data.signupToken);
         setScreen("signup2");
         setSignupError("");
       }
-    } catch { setSignupError("Cannot connect to server. Try again."); }
-    finally { setOtpLoading(false); }
+    } catch { if (isCurrent()) setSignupError("Cannot connect to server. Try again."); }
+    finally { if (isCurrent()) { otpRequestInFlight.current = false; setOtpLoading(false); } }
   }
 
   async function register() {
+    const mobileNumber = normalizeIndianMobileInput(mobile);
     if (!signupFullName.trim()) { setSignupError("Full name is required."); return; }
-    if (mobile.trim().length !== 10) { setSignupError("Enter a valid 10-digit mobile number."); return; }
+    if (mobileNumber.length !== 10) { setSignupError("Enter a valid 10-digit mobile number."); return; }
     if (!signupPassword.trim() || signupPassword.length < 8) { setSignupError("Password must be at least 8 characters."); return; }
     if (!signupAge || Number(signupAge) < 13 || Number(signupAge) > 80) { setSignupError("Select your age. Skillomate is for learners aged 13 and older."); return; }
     if (!signupToken && !DEV_UI_QA_ENABLED) { setSignupError("Please verify your mobile number again."); setScreen("signup1"); return; }
     setSignupLoading(true); setSignupError("");
     try {
-      const mobileNumber = mobile.trim();
       const fullName = signupFullName.trim();
       const { res, data } = await postApiJson(["/api/auth/register", "/api/auth/signup"], {
         fullName,
@@ -11920,7 +13780,7 @@ function AppContent() {
         signupToken,
       });
       if (!res) {
-        setSignupError("Registration endpoint is not available on this server.");
+        setSignupError("We could not create your account. Please try again later.");
         return;
       }
       if (!res.ok) setSignupError(data.error || "Registration failed.");
@@ -11932,6 +13792,7 @@ function AppContent() {
         }
         AsyncStorage.removeItem(AI_AVATAR_STORAGE_KEY);
         setAiRobotId(null);
+        setShowAuth(false); setSelectedCourse(null); setStartIndex(null); setMainScreen("home");
         setUser(authUser);
         setWishlist(authUser.wishlist || []);
         clearLoginForm();
@@ -11948,11 +13809,16 @@ function AppContent() {
   }
 
   function resetSignup() {
+    invalidateOtpRequest();
+    setOtpNotice("");
     setScreen("login"); setMobile(""); setOtp(""); setOtpSent(false); setSignupToken("");
     setSignupFullName(""); setSignupPassword(""); setSignupGender(""); setSignupAge(""); setSignupAvatar("a1"); setSignupError("");
   }
 
   async function handleLogout() {
+    const cancelledDownloads = downloadScopeRef.current?.cancel();
+    downloadsRef.current = {};
+    setDownloads({});
     AsyncStorage.removeItem(AI_AVATAR_STORAGE_KEY).catch(() => {});
     setAiRobotId(null);
     setWishlist([]);
@@ -11960,7 +13826,9 @@ function AppContent() {
     clearLoginForm();
     resetSignup();
     setLegalPage(null);
+    setShowAuth(false);
     setUser(null); setSelectedCourse(null); setStartIndex(null); setCourseAiTarget(null); setMainScreen("home");
+    await cancelledDownloads;
     await nativeSession.flush().catch(() => {});
   }
 
@@ -11980,8 +13848,10 @@ function AppContent() {
         }),
       });
 
-      if (DOWNLOADS_DIR) await FileSystem.deleteAsync(DOWNLOADS_DIR, { idempotent: true }).catch(() => {});
-      await AsyncStorage.multiRemove([AI_AVATAR_STORAGE_KEY, DOWNLOADS_STORAGE_KEY]);
+      const scope = downloadScopeRef.current;
+      await scope?.cancel();
+      if (scope?.root) await FileSystem.deleteAsync(scope.root, { idempotent: true }).catch(() => {});
+      await AsyncStorage.multiRemove([AI_AVATAR_STORAGE_KEY, ...(scope ? [scope.storageKey(DOWNLOADS_STORAGE_KEY)] : [])]);
 
       setDownloads({});
       setAiRobotId(null);
@@ -12007,6 +13877,119 @@ function AppContent() {
     }
   }
 
+  const fallbackBackAvailable = Boolean(
+    legalPage ||
+    courseAiTarget ||
+    certModal ||
+    showAppUpgrade ||
+    showProblemReport ||
+    (mainScreen === "courses" && selectedCourse) ||
+    (mainScreen !== "home")
+  );
+  const appSearchReferences = useMemo(() => ([
+    {
+      key: "privacy-policy",
+      title: "Privacy Policy",
+      subtitle: "How Skillomate handles your data",
+      icon: "shield-checkmark",
+      fn: () => setLegalPage("privacy"),
+      keywords: "privacy provacy privcy policy data security information personal terms legal",
+    },
+    {
+      key: "terms-conditions",
+      title: "Terms and Conditions",
+      subtitle: "Rules for using Skillomate",
+      icon: "document-text",
+      fn: () => setLegalPage("terms"),
+      keywords: "terms conditions legal rules refund download certificate account",
+    },
+    {
+      key: "support-help",
+      title: "Support",
+      subtitle: "Help with accounts, payments and lessons",
+      icon: "help-circle",
+      fn: () => setMainScreen("help"),
+      keywords: "support help contact issue problem report login otp video payment",
+    },
+    {
+      key: "subscription-details",
+      title: "Subscription Details",
+      subtitle: "Plan, billing and app store subscription",
+      icon: "card",
+      fn: openSubscriptionDetails,
+      keywords: "subscription detail details plan billing payment premium access cancel renew apple google razorpay phonepe",
+    },
+    {
+      key: "profile-settings",
+      title: "Profile",
+      subtitle: "Account, avatar and app settings",
+      icon: "person-circle",
+      fn: () => navigateRootTab("profile"),
+      keywords: "profile account settings avatar theme dark light logout delete account name age gender",
+    },
+    {
+      key: "certificates",
+      title: "Certificates",
+      subtitle: "Completed course certificates",
+      icon: "ribbon",
+      fn: () => setMainScreen("certificates"),
+      keywords: "certificate certificates completion download achievement course",
+    },
+    {
+      key: "saved-courses",
+      title: "Saved Courses",
+      subtitle: "Wishlist and bookmarked courses",
+      icon: "heart",
+      fn: () => setMainScreen("wishlist"),
+      keywords: "wishlist saved liked favourite favorite bookmarked courses",
+    },
+    {
+      key: "report-problem",
+      title: "Report Issue",
+      subtitle: "Tell Skillomate about a problem",
+      icon: "flag",
+      fn: () => openProblemReport("search"),
+      keywords: "report issue problem bug error complaint feedback",
+    },
+  ]), [navigateRootTab, openProblemReport, openSubscriptionDetails]);
+  const withAppSearch = useCallback(content => (
+    <AppSearchReferencesContext.Provider value={appSearchReferences}>
+      <View style={{ flex: 1 }}>
+        <ProgressSaveNotice
+          count={progressSaveStatus?.ownerId === user?._id && progressSaveStatus?.ownerSessionId === user?.sessionId ? progressSaveStatus?.count : 0}
+          retrying={progressSaveStatus?.retrying || false}
+          onRetry={() => progressSaveQueueRef.current?.retry()}
+        />
+        <View style={{ flex: 1 }}>{content}</View>
+      </View>
+    </AppSearchReferencesContext.Provider>
+  ), [appSearchReferences, progressSaveStatus, user?._id, user?.sessionId]);
+  const iosGlobalBackEnabled = Platform.OS === "ios" && (canGoBack || fallbackBackAvailable || showAuth);
+  const requestAnimatedBack = useCallback(() => {
+    if (Platform.OS === "ios" && globalBackGestureRef.current?.goBack?.()) return true;
+    return handleAppBack();
+  }, [handleAppBack]);
+  const requestCourseBack = useCallback(() => {
+    if (Platform.OS === "ios" && courseBackLayerRef.current?.goBack?.()) return true;
+    return handleAppBack();
+  }, [handleAppBack]);
+  const requestPlayerBack = useCallback(() => {
+    if (Platform.OS === "ios" && playerBackLayerRef.current?.goBack?.()) return true;
+    return handleAppBack();
+  }, [handleAppBack]);
+  const withGlobalBackGesture = useCallback((content, options = {}) => (
+    <GlobalEdgeBackGesture
+      ref={globalBackGestureRef}
+      enabled={iosGlobalBackEnabled && options.enabled !== false}
+      onBack={handleAppBack}
+      routeKey={currentRoute.key}
+      collapseHistory={Boolean(options.collapseHistory)}
+      backPreview={options.backPreview || null}
+    >
+      {content}
+    </GlobalEdgeBackGesture>
+  ), [currentRoute.key, handleAppBack, iosGlobalBackEnabled]);
+
   // ── Splash loader — shown while restoring session from storage ──────────────
   if (isRestoring) {
     return (
@@ -12018,36 +14001,36 @@ function AppContent() {
   }
 
   if (legalPage) {
-    return (
-      <GenieBackRoute
-        key={`legal-${legalPage}`}
-        origin={getRecentRouteOrigin()}
-        onTouchStartCapture={captureRouteOrigin}
-        onBack={() => setLegalPage(null)}
-      >
-        {close => <LegalContentScreen page={legalPage} onBack={close} />}
-      </GenieBackRoute>
+    return withGlobalBackGesture(
+      <LegalContentScreen page={legalPage} onBack={requestAnimatedBack} />
     );
   }
 
-  // ── Auth screens ────────────────────────────────────────────────────────────
-  if (!user) {
+  // ── Optional authentication: public browsing is the default. ─────────────────
+  if (!user && showAuth) {
     if (screen === "signup1") {
       return (
   <View style={{ flex: 1, backgroundColor: C.bg }}>
     <StatusBar barStyle={C.isDark ? "light-content" : "dark-content"} backgroundColor={C.bg} />
-    <SafeAreaView>
+    <SafeAreaView edges={["top", "left", "right"]}>
       <TouchableOpacity onPress={resetSignup} style={{ padding: 16 }} accessibilityRole="button" accessibilityLabel="Back to login">
         <Ionicons name="arrow-back" size={22} color={C.text} />
       </TouchableOpacity>
     </SafeAreaView>
     <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : "height"} style={{ flex: 1 }}>
-      <ScrollView contentContainerStyle={{ flexGrow: 1, paddingHorizontal: 24, paddingBottom: 40 }}>
+      <ScrollView
+        contentContainerStyle={[s.authSignupScrollContent, isTabletLayout && s.authSignupScrollContentTablet]}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
+        automaticallyAdjustKeyboardInsets={Platform.OS === "ios"}
+        showsVerticalScrollIndicator={false}
+      >
+        <View style={[s.authSignupContent, isTabletLayout && s.authSignupContentTablet]}>
         {/* Hero */}
-        <View style={{ alignItems: "center", marginBottom: 32 }}>
+        <View style={[s.authSignupHero, isTabletLayout && s.authSignupHeroTablet]}>
           <SkillomateLogo size="lg" />
-          <Text style={{ color: C.text, fontSize: 26, fontWeight: "900", marginTop: 20, textAlign: "center" }}>Join the AI Revolution</Text>
-          <Text style={{ color: C.textSub, fontSize: 14, marginTop: 8, textAlign: "center", lineHeight: 20 }}>Learn the skills that turn AI into income.</Text>
+          <Text style={[s.authSignupHeroTitle, isTabletLayout && s.authSignupHeroTitleTablet]}>Join the AI Revolution</Text>
+          <Text style={[s.authSignupHeroText, isTabletLayout && s.authSignupHeroTextTablet]}>Learn the skills that turn AI into income.</Text>
         </View>
 
         <StepBar current={1} />
@@ -12057,8 +14040,8 @@ function AppContent() {
         <FieldInput
           label="Phone Number"
           placeholder="Enter 10-digit number"
-          value={mobile} onChangeText={t => setMobile(t.replace(/[^0-9]/g, ""))}
-          keyboardType="phone-pad" editable={!otpSent} maxLength={10}
+          value={mobile} onChangeText={t => setMobile(normalizeIndianMobileInput(t))}
+          keyboardType="phone-pad" editable={!otpSent && !otpLoading}
         />
 
         {otpSent && (
@@ -12074,16 +14057,19 @@ function AppContent() {
                 accessibilityLabel="Mobile verification code"
               />
               <TouchableOpacity style={s.otpResendBtn}
-                onPress={() => { setOtpSent(false); setOtp(""); setSignupError(""); }}
+                onPress={() => sendOtp({ resend: true })}
+                disabled={otpLoading}
                 accessibilityRole="button"
+                accessibilityState={{ disabled: otpLoading, busy: otpLoading }}
                 accessibilityLabel="Resend mobile verification code">
-                <Text style={s.otpResendText}>Resend</Text>
+                {otpLoading ? <ActivityIndicator color={C.primary} /> : <Text style={s.otpResendText}>Resend</Text>}
               </TouchableOpacity>
             </View>
           </>
         )}
 
-        {!!signupError && <Text style={s.errorText}>{signupError}</Text>}
+        {!!otpNotice && <Text accessibilityLiveRegion="polite" style={{ color: C.primary, fontSize: 13, marginBottom: 12 }}>{otpNotice}</Text>}
+        {!!signupError && <Text accessibilityLiveRegion="polite" style={s.errorText}>{signupError}</Text>}
         {!otpSent
           ? <PrimaryBtn title="Send OTP" onPress={sendOtp} loading={otpLoading} />
           : <PrimaryBtn title="Verify Phone" onPress={verifyOtp} loading={otpLoading} />
@@ -12115,6 +14101,7 @@ function AppContent() {
             <Text style={{ color: C.primary, fontWeight: "700" }}>Log in</Text>
           </Text>
         </TouchableOpacity>
+        </View>
       </ScrollView>
     </KeyboardAvoidingView>
   </View>
@@ -12125,7 +14112,7 @@ function AppContent() {
       return (
   <View style={{ flex: 1, backgroundColor: C.bg }}>
     <StatusBar barStyle={C.isDark ? "light-content" : "dark-content"} backgroundColor={C.bg} />
-    <SafeAreaView>
+    <SafeAreaView edges={["top", "left", "right"]}>
       <TouchableOpacity
         onPress={() => { setScreen("signup1"); setSignupError(""); }}
         style={{ padding: 16 }}
@@ -12136,12 +14123,19 @@ function AppContent() {
       </TouchableOpacity>
     </SafeAreaView>
     <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : "height"} style={{ flex: 1 }}>
-      <ScrollView contentContainerStyle={{ flexGrow: 1, paddingHorizontal: 24, paddingBottom: 40 }}>
-        <View style={{ alignItems: "center", marginBottom: 24 }}>
+      <ScrollView
+        contentContainerStyle={[s.authSignupScrollContent, isTabletLayout && s.authSignupScrollContentTablet]}
+        keyboardShouldPersistTaps="handled"
+        keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
+        automaticallyAdjustKeyboardInsets={Platform.OS === "ios"}
+        showsVerticalScrollIndicator={false}
+      >
+        <View style={[s.authSignupContent, isTabletLayout && s.authSignupContentTablet]}>
+        <View style={[s.authSignupHero, isTabletLayout && s.authSignupHeroTablet, { marginBottom: 24 }]}>
           <SkillomateLogo size="lg" />
           <Text style={{ color: C.primary, fontSize: 11, fontWeight: "700", letterSpacing: 2, marginTop: 6, textTransform: "uppercase" }}>Step 2 of 2 — Profile Setup</Text>
-          <Text style={{ color: C.text, fontSize: 22, fontWeight: "900", marginTop: 12, textAlign: "center" }}>Tell us about yourself</Text>
-          <Text style={{ color: C.textSub, fontSize: 13, marginTop: 6, textAlign: "center" }}>Customize your learning experience with AI-driven personalization.</Text>
+          <Text style={[s.authSignupHeroTitle, isTabletLayout && s.authSignupHeroTitleTablet, { marginTop: 12 }]}>Tell us about yourself</Text>
+          <Text style={[s.authSignupHeroText, isTabletLayout && s.authSignupHeroTextTablet, { marginTop: 6 }]}>Customize your learning experience with AI-driven personalization.</Text>
         </View>
 
         <StepBar current={2} />
@@ -12251,6 +14245,7 @@ function AppContent() {
             <Text style={{ color: C.primary, fontWeight: "700" }}>Log in</Text>
           </Text>
         </TouchableOpacity>
+        </View>
       </ScrollView>
     </KeyboardAvoidingView>
   </View>
@@ -12264,21 +14259,21 @@ function AppContent() {
     <SafeAreaView style={s.authSafeArea}>
       <KeyboardAvoidingView behavior={Platform.OS === "ios" ? "padding" : "height"} style={s.authKeyboardView}>
         <ScrollView
-          contentContainerStyle={s.authScrollContent}
+          contentContainerStyle={[s.authScrollContent, isTabletLayout && s.authScrollContentTablet]}
           keyboardShouldPersistTaps="handled"
           keyboardDismissMode={Platform.OS === "ios" ? "interactive" : "on-drag"}
           automaticallyAdjustKeyboardInsets={Platform.OS === "ios"}
           showsVerticalScrollIndicator={false}
         >
-          <View style={s.authContent}>
+          <View style={[s.authContent, isTabletLayout && s.authContentTablet]}>
             <View style={s.authBrand}>
-              <SkillomateLogo size="md" />
-              <Text style={s.authBrandTagline}>LEARN · GROW · EARN</Text>
+              <SkillomateLogo size={isTabletLayout ? "lg" : "md"} />
+              <Text style={[s.authBrandTagline, isTabletLayout && s.authBrandTaglineTablet]}>LEARN · GROW · EARN</Text>
             </View>
 
-            <View style={s.authHeadingBlock}>
-              <Text style={s.authWelcome}>Welcome back</Text>
-              <Text style={s.authWelcomeSub}>Continue your AI learning journey.</Text>
+            <View style={[s.authHeadingBlock, isTabletLayout && s.authHeadingBlockTablet]}>
+              <Text style={[s.authWelcome, isTabletLayout && s.authWelcomeTablet]}>Welcome back</Text>
+              <Text style={[s.authWelcomeSub, isTabletLayout && s.authWelcomeSubTablet]}>Continue your AI learning journey.</Text>
             </View>
 
             <View style={s.authForm}>
@@ -12286,13 +14281,12 @@ function AppContent() {
                 label="Mobile number"
                 placeholder="Enter your mobile number"
                 value={email}
-                onChangeText={text => setEmail(text.replace(/[^0-9]/g, ""))}
+                onChangeText={text => setEmail(normalizeIndianMobileInput(text))}
                 autoCapitalize="none"
                 autoCorrect={false}
                 autoComplete="tel"
                 textContentType="telephoneNumber"
                 keyboardType="phone-pad"
-                maxLength={10}
                 returnKeyType="next"
                 blurOnSubmit={false}
                 onSubmitEditing={() => passwordInputRef.current?.focus()}
@@ -12363,6 +14357,20 @@ function AppContent() {
                   <Text style={s.authCreateText}>Create account</Text>
                 </TouchableOpacity>
               </View>
+
+              <TouchableOpacity
+                onPress={() => {
+                  navigateRootTab("home");
+                  setShowAuth(false);
+                  clearLoginForm();
+                  resetSignup();
+                }}
+                style={[s.btn, s.btnOutline, { marginTop: 8 }]}
+                accessibilityRole="button"
+                accessibilityLabel="Continue as Guest"
+              >
+                <Text style={{ color: C.primary, fontWeight: "700" }}>Continue as Guest</Text>
+              </TouchableOpacity>
             </View>
 
             <View style={s.authFooter}>
@@ -12404,126 +14412,210 @@ function AppContent() {
     );
   }
 
-  // ── Logged-in ───────────────────────────────────────────────────────────────
-  if (courseAiTarget) {
-    return (
-      <GenieBackRoute key="course-ai" origin={getRecentRouteOrigin()} onTouchStartCapture={captureRouteOrigin} onBack={() => setCourseAiTarget(null)}>
-        {close => (
-          <AiAssistantScreen
-            session={nativeSession}
-            mode="course"
-            fixedCourse={courseAiTarget}
-            user={user}
-            onBack={close}
-          />
-        )}
-      </GenieBackRoute>
-    );
+  if (!user && ["profile", "wishlist", "certificates", "subscription"].includes(mainScreen) && !selectedCourse) {
+    return withGlobalBackGesture(renderGuestAccount());
   }
 
-  const renderCourseLessonList = ({ onBack, onSelectVideo }) => (
-    <VideoListScreen
-      course={selectedCourse}
-      restoreScrollOffset={courseLessonListOffsetsRef.current.get(String(selectedCourse?._id)) || 0}
-      onSelectVideo={onSelectVideo}
-      playlistLoading={courseDetailLoading}
-      playlistError={courseDetailError}
-      onRetryPlaylist={retryCourseOpen}
-      onBack={onBack}
-      downloads={downloads}
-      onDownload={(video, courseId, courseTitle) => startDownload(video, courseId, courseTitle)}
-      onDeleteDownload={deleteDownload}
-      hasAccess={hasCourseAccess(user)}
-      onGoToHome={() => { loadCourseProgress(); setSelectedCourse(null); navigateRootTab("home"); }}
-      onGoToCourses={() => { loadCourseProgress(); setSelectedCourse(null); navigateRootTab("courses"); }}
-      onGoToAI={() => { setSelectedCourse(null); navigateRootTab("ai"); }}
-      onGoToDownloads={() => { setSelectedCourse(null); navigateRootTab("downloads"); }}
-      onGoToProfile={() => { setSelectedCourse(null); navigateRootTab("profile"); }}
-      aiRobotId={aiRobotId}
-      showBottomNav={false}
+  // ── Public browsing and account screens ─────────────────────────────────────
+  const renderWishlistScreen = () => (
+    <WishlistScreen
+      wishlist={wishlist}
+      onToggleWishlist={toggleWishlist}
+      onSelect={course => openCourse(course, { returnTo: "wishlist" })}
+      onBack={requestAnimatedBack}
+      user={user}
+      onGoToSubscription={openSubscriptionDetails}
+      appleSubscription={storeSubscription}
+      onOpenTerms={openSubscriptionTerms}
+      onOpenPrivacy={openSubscriptionPrivacy}
     />
   );
 
+  if (courseAiTarget) {
+    return withGlobalBackGesture(
+      <AiAssistantScreen
+        session={nativeSession}
+        mode="course"
+        fixedCourse={courseAiTarget}
+        user={user}
+        onBack={requestAnimatedBack}
+      />
+    );
+  }
+
+  if (mainScreen === "courses" && selectedCourse) {
+    const immediateBackRoute = currentRouteRef.current?.key !== currentRoute.key
+      ? currentRouteRef.current
+      : routeHistoryRef.current[routeHistoryRef.current.length - 1];
+    const playerReturnsToCourse = Boolean(
+      startIndex !== null && immediateBackRoute?.selectedCourse
+    );
+    const previewRoute = [
+      ...routeHistoryRef.current,
+      currentRouteRef.current,
+    ]
+      .filter(Boolean)
+      .reverse()
+      .find(route => !route.selectedCourse && ROOT_TAB_ORDER.includes(route.mainScreen));
+    const previewTab = ROOT_TAB_ORDER.includes(previewRoute?.mainScreen)
+      ? previewRoute.mainScreen
+      : "courses";
+    const courseRouteKey = `course-pager:${selectedCourse?._id || selectedCourse?.id || selectedCourse?.title || "course"}`;
+    const playerRouteKey = `${courseRouteKey}:player:${startIndex ?? "none"}`;
+    const clearCourseOpenStatus = () => setCourseOpenStatus({ key: "", loading: false, error: "" });
+    const courseScreen = (
+      <VideoListScreen
+        course={selectedCourse}
+        onSelectVideo={idx => {
+          const video = selectedCourse.videos?.[idx];
+          if (video?.locked) {
+            if (!user) { setSelectedCourse(null); setMainScreen("subscription"); return; }
+            openSubscriptionDetails(); return;
+          }
+          setStartIndex(idx);
+        }}
+        onBack={requestCourseBack}
+        backLabel={courseReturnRouteRef.current?.mainScreen === "wishlist" ? "Back to Wishlist" : "Back to courses"}
+        downloads={downloads}
+        onDownloadVideo={startDownload}
+        loadingLessons={courseOpenStatus.loading}
+        lessonLoadError={courseOpenStatus.error}
+        onRetryLessons={() => courseOpenRetryRef.current?.()}
+        onGoToHome={() => { loadCourseProgress(); setSelectedCourse(null); clearCourseOpenStatus(); navigateRootTab("home"); }}
+        onGoToCourses={() => { loadCourseProgress(); setSelectedCourse(null); clearCourseOpenStatus(); navigateRootTab("courses"); }}
+        onGoToAI={() => { setSelectedCourse(null); clearCourseOpenStatus(); navigateRootTab("ai"); }}
+        onGoToDownloads={() => { setSelectedCourse(null); clearCourseOpenStatus(); navigateRootTab("downloads"); }}
+        onGoToProfile={() => { setSelectedCourse(null); clearCourseOpenStatus(); navigateRootTab("profile"); }}
+        aiRobotId={aiRobotId}
+      />
+    );
+    const rootScreen = courseReturnRouteRef.current?.mainScreen === "wishlist" ? renderWishlistScreen() : (
+      <SwipeableRootTabs
+        activeTab={previewTab}
+        onNavigate={navigateRootTab}
+        renderTab={renderRootTab}
+        searchReferences={navCourseSearchReferences}
+      />
+    );
+    const playerDestination = playerReturnsToCourse ? courseScreen : rootScreen;
+    const activeCoursePager = startIndex !== null ? (
+      <InteractiveBackPager
+        key={playerRouteKey}
+        ref={playerBackLayerRef}
+        destination={playerDestination}
+        onBack={handleAppBack}
+        routeKey={playerRouteKey}
+      >
+          <ReelsScreen
+            courseId={selectedCourse._id}
+            course={selectedCourse}
+            initialIndex={selectedCourse.videos?.slice(0, startIndex).filter(video => !video.locked).length || 0}
+            initialTime={initialTime}
+            downloads={downloads}
+            onDownloadVideo={startDownload}
+            preloadedVideos={(preloadedVideos || selectedCourse.videos || []).filter(video => !video.locked)}
+            user={user}
+            session={nativeSession}
+            onRequireSignIn={() => setShowAuth(true)}
+            onVideoComplete={!user || isPreviewOnly ? undefined : markVideoComplete}
+            onVideoProgress={!user || isPreviewOnly ? undefined : saveVideoProgress}
+            onReportProblem={openProblemReport}
+            onBack={requestPlayerBack}
+            useAppBackTransition
+          />
+      </InteractiveBackPager>
+    ) : (
+      <InteractiveBackPager
+        key={courseRouteKey}
+        ref={courseBackLayerRef}
+        destination={rootScreen}
+        onBack={handleAppBack}
+        routeKey={courseRouteKey}
+      >
+        {courseScreen}
+      </InteractiveBackPager>
+    );
+    return withAppSearch(
+      <View style={s.courseBackStack}>
+        {activeCoursePager}
+        <CertificateModal cert={certModal} onClose={() => setCertModal(null)} />
+        <ProblemReportModal
+          visible={showProblemReport}
+          onClose={() => setShowProblemReport(false)}
+          user={user}
+          route={problemReportRoute}
+        />
+      </View>
+    );
+  }
+
   if (mainScreen === "certificates") {
-    return (
-      <GenieBackRoute key="certificates" origin={getRecentRouteOrigin()} onTouchStartCapture={captureRouteOrigin} onBack={() => setMainScreen("profile")}>
-        {close => <CertificatesScreen certificates={certificates} onBack={close} />}
-      </GenieBackRoute>
+    return withGlobalBackGesture(
+      <CertificatesScreen
+        certificates={certificates}
+        onBack={requestAnimatedBack}
+      />
     );
   }
 
   if (mainScreen === "subscription") {
-    return (
-      <GenieBackRoute key="subscription" origin={getRecentRouteOrigin()} onTouchStartCapture={captureRouteOrigin} onBack={() => setMainScreen("profile")}>
-        {close => (
-          <SubscriptionDetailsScreen
-            user={user}
-            session={nativeSession}
-            appleSubscription={storeSubscription}
-            onBack={close}
-            onOpenTerms={() => setLegalPage("terms")}
-            onOpenPrivacy={() => openLegalPage("privacy")}
-          />
-        )}
-      </GenieBackRoute>
+    return withGlobalBackGesture(
+      <SubscriptionDetailsScreen
+        user={user}
+        session={nativeSession}
+        onSubscriptionLoaded={mergeAccountEntitlement}
+        appleSubscription={storeSubscription}
+        onBack={requestAnimatedBack}
+        onOpenTerms={() => setLegalPage("terms")}
+        onOpenPrivacy={() => openLegalPage("privacy")}
+      />
     );
   }
 
   if (mainScreen === "help") {
-    return (
-      <GenieBackRoute key="help" origin={getRecentRouteOrigin()} onTouchStartCapture={captureRouteOrigin} onBack={() => setMainScreen("profile")}>
-        {close => <InfoPageScreen page={HELP_SUPPORT_CONTENT} onBack={close} />}
-      </GenieBackRoute>
+    return withGlobalBackGesture(
+      <InfoPageScreen
+        page={HELP_SUPPORT_CONTENT}
+        onBack={requestAnimatedBack}
+      />
     );
   }
 
   if (mainScreen === "terms") {
-    return (
-      <GenieBackRoute key="terms" origin={getRecentRouteOrigin()} onTouchStartCapture={captureRouteOrigin} onBack={() => setMainScreen("profile")}>
-        {close => <InfoPageScreen page={TERMS_CONTENT} onBack={close} />}
-      </GenieBackRoute>
+    return withGlobalBackGesture(
+      <InfoPageScreen
+        page={TERMS_CONTENT}
+        onBack={requestAnimatedBack}
+      />
     );
   }
 
   if (mainScreen === "privacy") {
-    return (
-      <GenieBackRoute key="privacy" origin={getRecentRouteOrigin()} onTouchStartCapture={captureRouteOrigin} onBack={() => setMainScreen("profile")}>
-        {close => <InfoPageScreen page={PRIVACY_CONTENT} onBack={close} />}
-      </GenieBackRoute>
+    return withGlobalBackGesture(
+      <InfoPageScreen
+        page={PRIVACY_CONTENT}
+        onBack={requestAnimatedBack}
+      />
     );
   }
 
   if (mainScreen === "wishlist") {
-    return (
-      <GenieBackRoute key="wishlist" origin={getRecentRouteOrigin()} onTouchStartCapture={captureRouteOrigin} onBack={() => navigateRootTab("profile")}>
-        {close => (
-          <WishlistScreen
-            wishlist={wishlist}
-            onToggleWishlist={toggleWishlist}
-            onSelect={c => openCourse(c)}
-            onCourseIntent={warmCoursePlaylist}
-            onBack={close}
-            user={user}
-            onGoToSubscription={openSubscriptionDetails}
-            appleSubscription={storeSubscription}
-            onOpenTerms={openSubscriptionTerms}
-            onOpenPrivacy={openSubscriptionPrivacy}
-          />
-        )}
-      </GenieBackRoute>
-    );
+    return withGlobalBackGesture(renderWishlistScreen());
   }
 
-  function renderRootTab(tab, { isActive = false, suppressHeader = false } = {}) {
+  function renderGuestAccount(feature = mainScreen) { return (
+    <GuestAccountScreen feature={feature} onSignIn={() => { resetSignup(); setShowAuth(true); }}
+      onBrowse={() => navigateRootTab("courses")} onBack={requestAnimatedBack} />
+  ); }
+
+  function renderRootTab(tab, { isActive = false } = {}) {
+    if (!user && ["ai", "downloads"].includes(tab)) return renderGuestAccount(tab);
     if (tab === "courses") {
       return (
         <CourseListScreen
-          onSelect={(course, scrollOffset) => {
-            courseCatalogScrollOffsetRef.current = Math.max(0, Number(scrollOffset) || 0);
-            openCourse(course);
-          }}
-          onCourseIntent={warmCoursePlaylist}
+          onSelect={c => openCourse(c)}
           user={user}
+          session={nativeSession}
           courseProgress={courseProgress}
           onRefreshProgress={loadCourseProgress}
           wishlist={wishlist}
@@ -12534,32 +14626,36 @@ function AppContent() {
           onGoToDownloads={() => navigateRootTab("downloads")}
           onGoToProfile={() => navigateRootTab("profile")}
           onGoToSubscription={openSubscriptionDetails}
+          onReportProblem={() => openProblemReport("courses")}
           appleSubscription={storeSubscription}
           onOpenTerms={openSubscriptionTerms}
           onOpenPrivacy={openSubscriptionPrivacy}
           aiRobotId={aiRobotId}
           keepPreviewMounted
           activeTab="courses"
-          restoreScrollOffset={courseCatalogScrollOffsetRef.current}
-          suppressHeader={suppressHeader}
+          onCatalogCoursesChange={updateNavSearchCourses}
         />
       );
     }
 
   if (tab === "downloads") {
-    const downloadItems = Object.values(downloads).filter(d => d.bunnyGuid);
+    const downloadItems = Object.values(downloads).filter(d => d.id || d.bunnyGuid);
     return (
       <View style={{ flex: 1, backgroundColor: C.bg }}>
         <StatusBar barStyle={C.isDark ? "light-content" : "dark-content"} backgroundColor={C.white} />
-        {!suppressHeader && <SafeAreaView style={{ backgroundColor: C.white }}>
-          <View style={[s.pageHeader, s.pageHeaderLogoOnly]}>
-            <SkillomateLogo size="sm" />
+        <SafeAreaView edges={["top", "left", "right"]} style={{ backgroundColor: C.white }}>
+          <View style={[s.pageHeader, s.pageHeaderLogoOnly, isTabletLayout && s.tabletContentFrame]}>
+            <SkillomateLogo size="sm" onPress={() => navigateRootTab("home")} />
           </View>
-        </SafeAreaView>}
+        </SafeAreaView>
+
+        <Text style={{ color: C.textSub, fontSize: 12, paddingHorizontal: 16, paddingVertical: 8 }}>
+          Downloads use your current connection, including mobile data. Use Wi-Fi to save data.
+        </Text>
 
         {downloadItems.length === 0 ? (
           <ScrollView
-            contentContainerStyle={[s.centered, { flexGrow: 1 }]}
+            contentContainerStyle={[s.centered, { flexGrow: 1 }, isTabletLayout && s.tabletListContent]}
             refreshControl={
               <RefreshControl
                 refreshing={downloadsRefreshing}
@@ -12575,14 +14671,22 @@ function AppContent() {
             </View>
             <Text style={{ fontSize: 20, fontWeight: "800", color: C.text, marginBottom: 8 }}>No Downloads Yet</Text>
             <Text style={{ fontSize: 14, color: C.textSub, textAlign: "center", paddingHorizontal: 40 }}>
-              Tap the download icon on any video to save it for offline viewing.
+              Open a course and tap Download beside a lesson, or use Download in the player.
             </Text>
+            <TouchableOpacity
+              onPress={() => navigateRootTab("courses")}
+              style={[s.btn, s.btnFill, { marginTop: 20 }]}
+              accessibilityRole="button"
+              accessibilityLabel="Browse courses to download lessons"
+            >
+              <Text style={s.btnText}>Browse Courses</Text>
+            </TouchableOpacity>
           </ScrollView>
         ) : (
           <FlatList
             data={downloadItems}
-            keyExtractor={(item, i) => item.bunnyGuid || String(i)}
-            contentContainerStyle={{ padding: 16, gap: 10, paddingBottom: 100 }}
+            keyExtractor={(item, i) => item.id || item.bunnyGuid || String(i)}
+            contentContainerStyle={[{ padding: 16, gap: 10, paddingBottom: 100 }, isTabletLayout && s.tabletListContent]}
             refreshControl={
               <RefreshControl
                 refreshing={downloadsRefreshing}
@@ -12601,24 +14705,25 @@ function AppContent() {
               const isDone = item.status === "done";
               const isDownloading = item.status === "downloading";
               const isError = item.status === "error";
-              const progressPercent = Math.round((item.progress || 0) * 100);
+              const presentation = downloadPresentation(item, formatDownloadSize);
+              const progressPercent = presentation.percent || 0;
               const statusColor = isError ? C.danger : isDone ? C.success : C.primary;
               const DownloadContent = isDone ? TouchableOpacity : View;
 
               const playDownload = () => {
                 const offlineVideo = {
-                  _id: item.videoId || item.bunnyGuid,
+                  _id: item.videoId || item.bunnyGuid || item.id,
+                  downloadId: item.id || item.bunnyGuid,
                   bunnyGuid: item.bunnyGuid,
                   bunnyLibraryId: item.bunnyLibraryId || "",
+                  provider: item.provider || (item.kind === "hls" ? "aws_cloudfront" : "offline"),
                   title: item.title,
                   order: 0,
                 };
                 const offlineCourseId = item.courseId && /^[a-f0-9]{24}$/i.test(item.courseId)
                   ? item.courseId : "000000000000000000000000";
-                courseOpenRequestRef.current += 1;
-                setCourseDetailLoading(false);
-                setCourseDetailError("");
                 setSelectedCourse({ _id: offlineCourseId, title: item.courseTitle || "Downloaded Video", videos: [offlineVideo] });
+                setCourseOpenStatus({ key: "", loading: false, error: "" });
                 setPreloadedVideos([offlineVideo]);
                 setStartIndex(0);
                 setInitialTime(0);
@@ -12636,7 +14741,7 @@ function AppContent() {
                         isDone
                           ? `${item.title}. Ready offline. Tap to play.`
                           : isDownloading
-                            ? `${item.title}. Downloading ${progressPercent} percent.`
+                            ? `${item.title}. ${presentation.label} ${presentation.detail}`
                             : `${item.title}. Download failed. ${item.errorMessage || "Check your connection and course access, then retry."}`
                       }
                       accessibilityState={{ disabled: !isDone, busy: isDownloading }}
@@ -12647,12 +14752,18 @@ function AppContent() {
                       } : {})}
                     >
                       <View style={[s.dlVideoThumb, !isDone && { opacity: 0.72 }]}>
-                        <RemoteThumbnailImage
-                          imageUrl={`${API_BASE}/api/bunny/thumbnail/${item.bunnyGuid}?libraryId=${encodeURIComponent(item.bunnyLibraryId || "")}`}
-                          screen="Downloads thumbnail"
-                          courseId={item.courseId}
-                          borderRadius={10}
-                        />
+                        {item.thumbnailUrl || item.bunnyGuid ? (
+                          <RemoteThumbnailImage
+                            imageUrl={item.thumbnailUrl || `${API_BASE}/api/bunny/thumbnail/${item.bunnyGuid}?libraryId=${encodeURIComponent(item.bunnyLibraryId || "")}`}
+                            screen="Downloads thumbnail"
+                            courseId={item.courseId}
+                            borderRadius={10}
+                          />
+                        ) : (
+                          <View style={[StyleSheet.absoluteFill, { backgroundColor: C.primaryLight, borderRadius: 10, alignItems: "center", justifyContent: "center" }]}>
+                            <Ionicons name="play-circle-outline" size={24} color={C.primary} />
+                          </View>
+                        )}
                         <View style={[StyleSheet.absoluteFill, s.dlVideoThumbOverlay]}>
                           {isDownloading
                             ? <ActivityIndicator size="small" color={C.primary} />
@@ -12675,36 +14786,34 @@ function AppContent() {
                               color={statusColor}
                             />
                             <Text style={{ color: statusColor, fontSize: 11, fontWeight: "700" }}>
-                              {isError ? "Download failed" : isDownloading ? `Downloading ${progressPercent}%` : "Ready offline"}
+                              {presentation.label}
                             </Text>
                           </View>
-                          {isDownloading && (
+                          {isDownloading && presentation.phase === "transferring" && presentation.percent !== null && (
                             <View style={[s.dlProgressBar, { flex: 1, minWidth: 36, marginTop: 0 }]}>
                               <View style={[s.dlProgressFill, { width: `${progressPercent}%` }]} />
                             </View>
                           )}
-                          {isDone && item.size > 0 && (
-                            <Text style={{ color: C.textMuted, fontSize: 11 }}>
-                              {item.size > 1024 * 1024 * 1024
-                                ? `${(item.size / (1024 * 1024 * 1024)).toFixed(1)} GB`
-                                : `${Math.round(item.size / (1024 * 1024))} MB`}
-                            </Text>
-                          )}
                         </View>
+                        {!!presentation.detail && <Text style={{ color: C.textSub, fontSize: 11, marginTop: 5 }}>{presentation.detail}</Text>}
                       </View>
                     </DownloadContent>
                     <TouchableOpacity
-                      style={s.dlDeleteButton}
+                      style={[s.dlDeleteButton, isDownloading && { width: 64, minHeight: 48 }]}
+                      disabled={presentation.phase === "cancelling" && isDownloading}
                       onPress={() => {
+                        if (isDownloading) { deleteDownload(item.id || item.bunnyGuid); return; }
                         Alert.alert("Remove Download", `Remove "${item.title}" from downloads?`, [
                           { text: "Cancel", style: "cancel" },
-                          { text: "Remove", style: "destructive", onPress: () => deleteDownload(item.bunnyGuid) },
+                          { text: "Remove", style: "destructive", onPress: () => deleteDownload(item.id || item.bunnyGuid) },
                         ]);
                       }}
                       accessibilityRole="button"
-                      accessibilityLabel={`Remove ${item.title} from downloads`}
+                      accessibilityLabel={isDownloading ? `Cancel download ${item.title}` : `Remove ${item.title} from downloads`}
+                      accessibilityState={{ disabled: presentation.phase === "cancelling" && isDownloading }}
                     >
-                      <Ionicons name="trash-outline" size={20} color={C.textMuted} />
+                      {isDownloading ? <Text style={{ color: C.primary, fontWeight: "700", fontSize: 12 }}>Cancel</Text>
+                        : <Ionicons name="trash-outline" size={20} color={C.textMuted} />}
                     </TouchableOpacity>
                   </View>
 
@@ -12747,13 +14856,13 @@ function AppContent() {
       <AiAssistantScreen
         session={nativeSession}
         user={user}
+        activeCourseHint={aiActiveCourseHint}
         isRootTabActive={isActive}
         onGoToHome={() => navigateRootTab("home")}
         onGoToCourses={() => navigateRootTab("courses")}
         onGoToDownloads={() => navigateRootTab("downloads")}
         onGoToProfile={() => navigateRootTab("profile")}
         onRobotChange={id => setAiRobotId(id)}
-        suppressHeader={suppressHeader}
       />
     );
   }
@@ -12780,134 +14889,61 @@ function AppContent() {
         onOpenHeroPreview={openHeroPreview}
         courseProgress={courseProgress}
         aiRobotId={aiRobotId}
-        suppressHeader={suppressHeader}
+        onCatalogCoursesChange={updateNavSearchCourses}
       />
     </View>
   );
   }
 
   if (mainScreen === "profile") {
-    return (
-      <GenieBackRoute key="profile" origin={getRecentRouteOrigin()} onTouchStartCapture={captureRouteOrigin} onBack={() => navigateRootTab("home")}>
-        <ProfileScreen
-          user={user}
-          onLogout={handleLogout}
-          onDeleteAccount={handleDeleteAccount}
-          wishlistCount={wishlist.length}
-          certificatesCount={certificates.length}
-          onGoToWishlist={() => setMainScreen("wishlist")}
-          onGoToCertificates={() => setMainScreen("certificates")}
-          onGoToSubscription={() => setMainScreen("subscription")}
-          onOpenLegal={setLegalPage}
-          onGoToHome={() => navigateRootTab("home")}
-          onGoToCourses={() => navigateRootTab("courses")}
-          onGoToAI={() => navigateRootTab("ai")}
-          onGoToDownloads={() => navigateRootTab("downloads")}
-          onAvatarChange={avatarId => {
-            setUser(prev => {
-              if (!prev) return prev;
-              return { ...prev, avatar: avatarId };
-            });
-          }}
-          aiRobotId={aiRobotId}
-          refreshing={profileRefreshing}
-          onRefresh={refreshProfile}
-        />
-      </GenieBackRoute>
+    return withGlobalBackGesture(
+      withAppSearch(<ProfileScreen
+        session={nativeSession}
+        user={user}
+        onLogout={handleLogout}
+        onDeleteAccount={handleDeleteAccount}
+        wishlistCount={wishlist.length}
+        certificatesCount={certificates.length}
+        onGoToWishlist={() => setMainScreen("wishlist")}
+        onGoToCertificates={() => setMainScreen("certificates")}
+        onGoToSubscription={() => setMainScreen("subscription")}
+        onOpenLegal={setLegalPage}
+        themeMode={themeMode}
+        resolvedThemeMode={resolveThemeMode(themeMode, systemScheme)}
+        onThemeChange={changeTheme}
+        onGoToHome={() => navigateRootTab("home")}
+        onGoToCourses={() => navigateRootTab("courses")}
+        onGoToAI={() => navigateRootTab("ai")}
+        onGoToDownloads={() => navigateRootTab("downloads")}
+        onAvatarChange={avatarId => {
+          setUser(prev => {
+            if (!prev) return prev;
+            return { ...prev, avatar: avatarId };
+          });
+        }}
+        onProfileChange={profilePatch => {
+          setUser(prev => {
+            if (!prev) return prev;
+            return { ...prev, ...profilePatch };
+          });
+        }}
+        aiRobotId={aiRobotId}
+        refreshing={profileRefreshing}
+        onRefresh={refreshProfile}
+        searchReferences={navCourseSearchReferences}
+      />)
     );
   }
 
   const activeRootTab = ROOT_TAB_ORDER.includes(mainScreen) ? mainScreen : "home";
-  const courseRouteVisible = mainScreen === "courses" && Boolean(selectedCourse);
-  const playerRouteVisible = courseRouteVisible && startIndex !== null;
-  return (
-    <View style={{ flex: 1, backgroundColor: C.bg }} onTouchStartCapture={captureRouteOrigin}>
-      <View style={{ flex: 1 }}>
-        <SwipeableRootTabs
-          activeTab={activeRootTab}
-          onNavigate={navigateRootTab}
-          renderTab={renderRootTab}
-          headerUser={user}
-          onOpenProfile={() => navigateRootTab("profile")}
-          hideBottomNav
-        />
-      </View>
-
-      {courseRouteVisible ? (
-        <View style={s.routeStackForeground}>
-          <View style={StyleSheet.absoluteFill} pointerEvents="none">
-            <CourseCatalogBackPreview
-              selectedCourse={selectedCourse}
-              courseProgress={courseProgress}
-              restoreScrollOffset={courseCatalogScrollOffsetRef.current}
-            />
-          </View>
-          <View style={[StyleSheet.absoluteFill, { zIndex: 1 }]}>
-            <GenieBackRoute
-              key="course-lessons"
-              transparentHost
-              origin={getRecentRouteOrigin()}
-              onTouchStartCapture={captureRouteOrigin}
-              onBack={closeCourse}
-            >
-              {close => renderCourseLessonList({
-                onBack: close,
-                onSelectVideo: (idx, scrollOffset) => {
-                  courseLessonListOffsetsRef.current.set(
-                    String(selectedCourse._id),
-                    Math.max(0, Number(scrollOffset) || 0)
-                  );
-                  setStartIndex(idx);
-                },
-              })}
-            </GenieBackRoute>
-          </View>
-        </View>
-      ) : null}
-
-      {playerRouteVisible ? (
-        <View style={[s.routeStackForeground, { zIndex: 20, elevation: 20 }]}>
-          <GenieBackRoute
-            key="course-player"
-            motion="player"
-            transparentHost
-            origin={getRecentRouteOrigin()}
-            onTouchStartCapture={captureRouteOrigin}
-            onBack={backToLessons}
-          >
-            {close => (
-              <ReelsScreen
-                courseId={selectedCourse._id}
-                course={selectedCourse}
-                initialIndex={startIndex}
-                initialTime={initialTime}
-                downloads={downloads}
-                preloadedVideos={preloadedVideos || (DEV_UI_QA_ENABLED ? selectedCourse.videos : null)}
-                user={user}
-                session={nativeSession}
-                onVideoComplete={isPreviewOnly ? undefined : markVideoComplete}
-                onVideoProgress={isPreviewOnly ? undefined : saveVideoProgress}
-                onReportProblem={openProblemReport}
-                onGoToDownloads={() => navigateRootTab("downloads")}
-                onDownload={(video, courseId, courseTitle) => startDownload(video, courseId, courseTitle)}
-                onBack={close}
-              />
-            )}
-          </GenieBackRoute>
-        </View>
-      ) : null}
-
-      {!playerRouteVisible ? (
-        <BottomNav
-          persistent
-          active={activeRootTab}
-          onHome={() => navigateRootTab("home")}
-          onCourses={() => navigateRootTab("courses")}
-          onDownloads={() => navigateRootTab("downloads")}
-          onAI={() => navigateRootTab("ai")}
-          onProfile={() => navigateRootTab("profile")}
-        />
-      ) : null}
+  return withGlobalBackGesture(
+    withAppSearch(<View style={{ flex: 1, backgroundColor: C.bg }}>
+      <SwipeableRootTabs
+        activeTab={activeRootTab}
+        onNavigate={navigateRootTab}
+        renderTab={renderRootTab}
+        searchReferences={navCourseSearchReferences}
+      />
       <CertificateModal cert={certModal} onClose={() => setCertModal(null)} />
       <ProblemReportModal
         visible={showProblemReport}
@@ -12923,15 +14959,8 @@ function AppContent() {
         onOpenTerms={openSubscriptionTerms}
         onOpenPrivacy={openSubscriptionPrivacy}
       />
-    </View>
-  );
-}
-
-export default function App() {
-  return (
-    <SafeAreaProvider>
-      <AppContent />
-    </SafeAreaProvider>
+    </View>),
+    { enabled: false, collapseHistory: true }
   );
 }
 
@@ -12948,6 +14977,85 @@ return StyleSheet.create({
 	    width: "100%",
 	    height: "100%",
 	  },
+  globalEdgeBackRoot: {
+    flex: 1,
+    position: "relative",
+    overflow: "hidden",
+    backgroundColor: C.bg,
+  },
+  globalEdgeBackUnderlay: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 0,
+    backgroundColor: C.bg,
+  },
+  globalEdgeBackDestination: {
+    flex: 1,
+    width: "100%",
+    height: "100%",
+    backgroundColor: C.bg,
+  },
+  globalEdgeBackFallback: {
+    flex: 1,
+    alignItems: "center",
+    justifyContent: "center",
+    paddingHorizontal: 28,
+    backgroundColor: C.bg,
+  },
+  globalEdgeBackSurface: {
+    flex: 1,
+    zIndex: 1,
+    backgroundColor: C.bg,
+    shadowColor: "#000",
+    shadowOpacity: 0.24,
+    shadowRadius: 14,
+    shadowOffset: { width: -5, height: 0 },
+  },
+  globalEdgeBackContent: {
+    flex: 1,
+    backgroundColor: C.bg,
+  },
+  globalEdgeBackContentActive: {
+    borderTopLeftRadius: 24,
+    borderBottomLeftRadius: 24,
+    overflow: "hidden",
+  },
+  courseBackStack: {
+    flex: 1,
+    overflow: "hidden",
+    backgroundColor: C.bg,
+  },
+  interactiveBackPager: {
+    flex: 1,
+    overflow: "hidden",
+    backgroundColor: C.bg,
+  },
+  interactiveBackTrack: {
+    height: "100%",
+    flexDirection: "row",
+    shadowColor: "#000",
+    shadowOpacity: 0.24,
+    shadowRadius: 14,
+    shadowOffset: { width: -5, height: 0 },
+  },
+  interactiveBackPage: {
+    height: "100%",
+    backgroundColor: C.bg,
+  },
+  tabletContentFrame: {
+    width: "100%",
+    maxWidth: 760,
+    alignSelf: "center",
+  },
+  tabletListContent: {
+    width: "100%",
+    maxWidth: 760,
+    alignSelf: "center",
+  },
+  courseListTabletFrame: {
+    width: "100%",
+    maxWidth: 920,
+    alignSelf: "center",
+  },
 	  logoBox: {
 	    backgroundColor: C.surface, alignItems: "center", justifyContent: "center",
 	    borderWidth: 1, borderColor: C.accentSoft,
@@ -12965,6 +15073,10 @@ return StyleSheet.create({
   authSafeArea: { flex: 1, backgroundColor: C.bg },
   authKeyboardView: { flex: 1 },
   authScrollContent: { flexGrow: 1 },
+  authScrollContentTablet: {
+    justifyContent: "center",
+    paddingVertical: 44,
+  },
   authContent: {
     flex: 1,
     width: "100%",
@@ -12972,9 +15084,18 @@ return StyleSheet.create({
     alignSelf: "center",
     paddingHorizontal: 24,
     // Match Android's login composition to the iPhone safe-area layout.
-    // React Native's built-in SafeAreaView only supplies the larger inset on iOS.
+    // Android already includes a compact status-bar offset in this layout.
     paddingTop: Platform.OS === "android" ? 87 : 24,
     paddingBottom: Platform.OS === "android" ? 44 : 8,
+  },
+  authContentTablet: {
+    flex: 0,
+    maxWidth: 620,
+    minHeight: 690,
+    paddingHorizontal: 0,
+    paddingTop: 28,
+    paddingBottom: 8,
+    justifyContent: "center",
   },
   authBrand: { alignItems: "center" },
   authBrandTagline: {
@@ -12984,9 +15105,18 @@ return StyleSheet.create({
     letterSpacing: 1.8,
     marginTop: 5,
   },
+  authBrandTaglineTablet: {
+    fontSize: 13,
+    lineHeight: 18,
+    letterSpacing: 2.8,
+    marginTop: 10,
+  },
   authHeadingBlock: { marginTop: 52, marginBottom: 30 },
+  authHeadingBlockTablet: { marginTop: 58, marginBottom: 34 },
   authWelcome: { ...TYPE.display, color: C.text, fontWeight: "800", lineHeight: 39 },
+  authWelcomeTablet: { fontSize: 36, lineHeight: 44 },
   authWelcomeSub: { fontSize: 16, lineHeight: 23, color: C.textSub, marginTop: 8 },
+  authWelcomeSubTablet: { fontSize: 17, lineHeight: 25 },
   authForm: { width: "100%" },
   authPasswordLabelRow: {
     minHeight: MIN_TOUCH_TARGET,
@@ -13045,6 +15175,56 @@ return StyleSheet.create({
   authFooterLink: { minHeight: MIN_TOUCH_TARGET, justifyContent: "center", paddingHorizontal: 10 },
   authFooterLinkText: { ...TYPE.caption, color: C.textMuted },
   authFooterSeparator: { color: C.borderStrong, fontSize: 12 },
+  authSignupScrollContent: {
+    flexGrow: 1,
+    paddingHorizontal: 24,
+    paddingBottom: 40,
+  },
+  authSignupScrollContentTablet: {
+    justifyContent: "center",
+    paddingHorizontal: 48,
+    paddingTop: 20,
+    paddingBottom: 56,
+  },
+  authSignupContent: {
+    width: "100%",
+    maxWidth: 480,
+    alignSelf: "center",
+  },
+  authSignupContentTablet: {
+    maxWidth: 620,
+  },
+  authSignupHero: {
+    alignItems: "center",
+    marginBottom: 32,
+  },
+  authSignupHeroTablet: {
+    marginBottom: 38,
+  },
+  authSignupHeroTitle: {
+    color: C.text,
+    fontSize: 26,
+    lineHeight: 32,
+    fontWeight: "900",
+    marginTop: 20,
+    textAlign: "center",
+  },
+  authSignupHeroTitleTablet: {
+    fontSize: 34,
+    lineHeight: 41,
+  },
+  authSignupHeroText: {
+    color: C.textSub,
+    fontSize: 14,
+    lineHeight: 20,
+    marginTop: 8,
+    textAlign: "center",
+  },
+  authSignupHeroTextTablet: {
+    fontSize: 16,
+    lineHeight: 24,
+    maxWidth: 480,
+  },
   authTagline: { ...TYPE.label, color: C.textSub, marginTop: 6, textTransform: "uppercase" },
   authTitle: { ...TYPE.h1, color: C.text, marginBottom: 6 },
   authSub: { ...TYPE.body, color: C.textSub, marginBottom: SPACE.xl },
@@ -13129,30 +15309,6 @@ return StyleSheet.create({
   },
 
   // Navigation
-  genieRouteHost: {
-    width: "100%",
-    height: "100%",
-    overflow: "hidden",
-    backgroundColor: C.bg,
-  },
-  genieRouteHostTransparent: { backgroundColor: "transparent" },
-  genieRouteSurface: {
-    width: "100%",
-    height: "100%",
-    backgroundColor: C.bg,
-    shadowColor: "#000000",
-    shadowOpacity: C.isDark ? 0.34 : 0.16,
-    shadowRadius: 18,
-    shadowOffset: { width: -5, height: 0 },
-  },
-  routeStackForeground: {
-    ...StyleSheet.absoluteFillObject,
-    width: "100%",
-    height: "100%",
-    zIndex: 10,
-    elevation: 10,
-    backgroundColor: "transparent",
-  },
   pageHeader: {
     flexDirection: "row", alignItems: "center",
     paddingHorizontal: 16, paddingVertical: 12,
@@ -13385,8 +15541,8 @@ return StyleSheet.create({
   },
   reportSheet: {
     width: "100%",
-    maxHeight: "92%",
-    backgroundColor: "#101113",
+    flexShrink: 1,
+    backgroundColor: C.surface,
     borderTopLeftRadius: 22,
     borderTopRightRadius: 22,
     borderWidth: 1,
@@ -13401,6 +15557,13 @@ return StyleSheet.create({
     gap: 12,
     marginBottom: 16,
   },
+  reportScroll: {
+    flexShrink: 1,
+  },
+  reportScrollContent: {
+    flexGrow: 1,
+    paddingBottom: Platform.OS === "ios" ? 88 : 72,
+  },
   reportMark: {
     width: 46,
     height: 46,
@@ -13410,7 +15573,7 @@ return StyleSheet.create({
     backgroundColor: "#EF2F32",
   },
   reportEyebrow: {
-    color: "#FF686B",
+    color: C.danger,
     fontSize: 10,
     lineHeight: 13,
     fontWeight: "900",
@@ -13453,9 +15616,9 @@ return StyleSheet.create({
     justifyContent: "space-between",
     paddingHorizontal: 14,
     borderRadius: 10,
-    backgroundColor: "#15181D",
+    backgroundColor: C.panelSecondary,
     borderWidth: 1,
-    borderColor: "#303640",
+    borderColor: C.borderStrong,
   },
   reportCategoryButtonActive: {
     backgroundColor: C.primary,
@@ -13475,7 +15638,7 @@ return StyleSheet.create({
     color: C.text,
     fontSize: 15,
     lineHeight: 22,
-    backgroundColor: "#15181D",
+    backgroundColor: C.panelSecondary,
     borderWidth: 1.4,
     borderColor: C.primary,
     borderRadius: 12,
@@ -13483,7 +15646,7 @@ return StyleSheet.create({
     paddingVertical: 13,
   },
   reportCounter: {
-    color: C.textMuted,
+    color: C.textSub,
     fontSize: 11,
     lineHeight: 15,
     textAlign: "right",
@@ -13507,8 +15670,8 @@ return StyleSheet.create({
     justifyContent: "center",
     borderRadius: 10,
     borderWidth: 1,
-    borderColor: "#62656B",
-    backgroundColor: "#242426",
+    borderColor: C.borderStrong,
+    backgroundColor: C.panelSecondary,
     paddingHorizontal: 12,
   },
   reportCancelText: {
@@ -13573,74 +15736,108 @@ return StyleSheet.create({
     marginTop: 8,
     marginBottom: 18,
   },
-  bottomNav: {
+  bottomNavDock: {
     position: "absolute",
-    left: 14,
-    right: 14,
-    bottom: 10,
-    zIndex: 50,
-    elevation: 20,
+    left: 0,
+    right: 0,
+    bottom: 0,
+    height: Platform.OS === "ios" ? 150 : 96,
+    zIndex: 60,
+    elevation: 30,
+    justifyContent: "flex-end",
+    paddingBottom: Platform.OS === "ios" ? 18 : 24,
+    backgroundColor: "transparent",
+    overflow: "visible",
+  },
+  bottomNavDockTablet: {
+    bottom: Platform.OS === "ios" ? 16 : 12,
+    height: Platform.OS === "ios" ? 136 : 118,
+    paddingBottom: Platform.OS === "ios" ? 22 : 24,
+  },
+  bottomNavDockCompact: {
+    height: Platform.OS === "ios" ? 126 : 96,
+  },
+  bottomNavDockSearchOpen: {
+    top: 0,
+    height: "100%",
+    justifyContent: "flex-start",
+    paddingTop: Platform.OS === "ios" ? 58 : 28,
+    paddingBottom: 0,
+    backgroundColor: C.isDark ? "rgba(0,0,0,0.72)" : "rgba(250,247,241,0.92)",
+  },
+  bottomNav: {
+    marginHorizontal: 14,
+    zIndex: 61,
+    elevation: 31,
     flexDirection: "row",
     alignItems: "center",
-    backgroundColor: C.isDark ? "rgba(35,35,37,0.97)" : "rgba(250,250,251,0.96)",
+    backgroundColor: C.isDark ? "#121211" : "#FFFDFA",
     borderWidth: 1,
-    borderColor: C.isDark ? "rgba(255,255,255,0.20)" : "rgba(30,24,16,0.12)",
-    borderRadius: 27,
+    borderColor: C.isDark ? "rgba(231,188,104,0.2)" : "rgba(30,24,16,0.12)",
+    borderRadius: 26,
     paddingHorizontal: 8,
-    paddingVertical: 3,
+    paddingVertical: 7,
     shadowColor: "#000",
-    shadowOpacity: C.isDark ? 0.18 : 0.08,
-    shadowRadius: 13,
-    shadowOffset: { width: 0, height: 5 },
-    overflow: "visible",
+    shadowOpacity: C.isDark ? 0.34 : 0.12,
+    shadowRadius: 18,
+    shadowOffset: { width: 0, height: 8 },
   },
-  bottomNavCompact: {
-    left: 20,
-    right: 20,
-    borderRadius: 21,
-    paddingHorizontal: 6,
-    paddingVertical: 2,
+  bottomNavSearchMode: {
+    backgroundColor: "transparent",
+    borderColor: "transparent",
+    shadowOpacity: 0,
+    shadowRadius: 0,
+    elevation: 0,
+    paddingHorizontal: 0,
+    paddingVertical: 0,
+    marginHorizontal: 20,
   },
-  bottomNavTabsRow: {
-    flex: 1,
-    minWidth: 0,
-    minHeight: 46,
-    flexDirection: "row",
-    alignItems: "center",
-    overflow: "visible",
+  bottomNavScrim: {
+    position: "absolute",
+    left: 0,
+    right: 0,
+    bottom: 0,
+    top: 0,
+    zIndex: 60,
+    elevation: 30,
+    backgroundColor: "transparent",
   },
-  bottomNavTabsRowCompact: {
-    minHeight: 36,
-  },
-
   bottomTab: {
     flex: 1,
     flexBasis: "20%",
     minWidth: 0,
-    minHeight: 46,
+    minHeight: 66,
     alignItems: "center",
     justifyContent: "center",
     gap: 3,
     borderRadius: 20,
-    zIndex: 3,
   },
-  bottomTabCompact: {
-    minHeight: 36,
-    gap: 0,
-    borderRadius: 17,
+  bottomTabPressed: {
+    opacity: 0.72,
+    transform: [{ scale: 0.98 }],
+  },
+  bottomTabMotion: {
+    width: "100%",
+    minHeight: 66,
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 3,
+  },
+  bottomTabIndicator: {
+    position: "absolute",
+    bottom: -1,
+    width: 18,
+    height: 3,
+    borderRadius: 2,
+    backgroundColor: C.primary,
   },
   bottomTabIcon: {
-    width: 28,
-    height: 27,
-    borderRadius: 14,
+    width: 42,
+    height: 42,
+    borderRadius: 21,
     alignItems: "center",
     justifyContent: "center",
     overflow: "hidden",
-  },
-  bottomTabIconCompact: {
-    width: 23,
-    height: 22,
-    borderRadius: 11,
   },
   bottomTabIconActive: {
     backgroundColor: C.isDark ? "rgba(231,188,104,0.16)" : "rgba(197,139,42,0.14)",
@@ -13651,9 +15848,11 @@ return StyleSheet.create({
     flexDirection: "row",
     alignItems: "center",
     gap: 10,
-    borderRadius: 20,
-    paddingHorizontal: 10,
-    backgroundColor: C.isDark ? "rgba(255,255,255,0.055)" : "rgba(20,18,15,0.06)",
+    borderRadius: 18,
+    paddingHorizontal: 12,
+    backgroundColor: C.isDark ? "#1F1F1F" : "#FFFFFF",
+    borderWidth: 1,
+    borderColor: C.isDark ? "rgba(255,255,255,0.1)" : "rgba(30,24,16,0.14)",
   },
   bottomNavSearchIcon: {
     width: 42,
@@ -13684,12 +15883,12 @@ return StyleSheet.create({
     position: "absolute",
     left: 0,
     right: 0,
-    bottom: 74,
-    borderRadius: 16,
+    top: 72,
+    borderRadius: 20,
     overflow: "hidden",
-    backgroundColor: C.isDark ? "rgba(24,24,23,0.98)" : "rgba(255,253,248,0.98)",
+    backgroundColor: C.isDark ? "rgba(27,27,27,0.99)" : "rgba(255,253,248,0.99)",
     borderWidth: 1,
-    borderColor: C.isDark ? "rgba(231,188,104,0.2)" : "rgba(30,24,16,0.12)",
+    borderColor: C.isDark ? "rgba(255,255,255,0.08)" : "rgba(30,24,16,0.12)",
     shadowColor: "#000",
     shadowOpacity: C.isDark ? 0.28 : 0.12,
     shadowRadius: 16,
@@ -13697,27 +15896,27 @@ return StyleSheet.create({
     elevation: 24,
   },
   bottomNavSearchResult: {
-    minHeight: 58,
+    minHeight: 64,
     flexDirection: "row",
     alignItems: "center",
-    gap: 10,
-    paddingHorizontal: 12,
+    gap: 14,
+    paddingHorizontal: 16,
     borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: C.border,
+    borderBottomColor: C.isDark ? "rgba(255,255,255,0.1)" : C.border,
   },
   bottomNavSearchResultIcon: {
-    width: 34,
-    height: 34,
-    borderRadius: 17,
+    width: 38,
+    height: 38,
+    borderRadius: 19,
     alignItems: "center",
     justifyContent: "center",
     backgroundColor: C.isDark ? "rgba(231,188,104,0.14)" : C.primaryLight,
   },
   bottomNavSearchResultTitle: {
     color: C.text,
-    fontSize: 13,
-    lineHeight: 17,
-    fontWeight: "900",
+    fontSize: 16,
+    lineHeight: 21,
+    fontWeight: "800",
   },
   bottomNavSearchResultSubtitle: {
     color: C.textSub,
@@ -13742,44 +15941,14 @@ return StyleSheet.create({
     width: "100%",
     textAlign: "center",
     fontSize: 10.5,
-    lineHeight: 12,
+    lineHeight: 14,
     color: C.slateGray,
     includeFontPadding: false,
-  },
-  bottomTabLabelCompact: {
-    fontSize: 8.5,
-    lineHeight: 10,
   },
   swipePagerViewport: {
     flex: 1,
     overflow: "hidden",
-    backgroundColor: C.bg,
-  },
-  persistentAppHeader: {
-    zIndex: 80,
-    backgroundColor: C.bg,
-    borderBottomWidth: StyleSheet.hairlineWidth,
-    borderBottomColor: C.border,
-  },
-  persistentAppHeaderInner: {
-    minHeight: 58,
-    paddingHorizontal: 14,
-    flexDirection: "row",
-    alignItems: "center",
-    justifyContent: "space-between",
-  },
-  persistentHeaderProfile: {
-    width: MIN_TOUCH_TARGET,
-    height: MIN_TOUCH_TARGET,
-    borderRadius: MIN_TOUCH_TARGET / 2,
-    alignItems: "center",
-    justifyContent: "center",
-    borderWidth: 1.5,
-    borderColor: C.primary,
-  },
-  nativeRootPager: {
-    flex: 1,
-    backgroundColor: C.bg,
+    backgroundColor: "#000",
   },
   swipePagerTrack: {
     position: "absolute",
@@ -13787,27 +15956,19 @@ return StyleSheet.create({
     left: 0,
     flexDirection: "row",
   },
+  rootSearchInteractionShield: {
+    ...StyleSheet.absoluteFillObject,
+    zIndex: 40,
+    elevation: 20,
+    backgroundColor: "transparent",
+  },
   swipePagerPage: {
-    flex: 1,
+    zIndex: 1,
     backgroundColor: C.bg,
     overflow: "hidden",
   },
   staticRootTabPage: {
     flex: 1,
-    position: "relative",
-    overflow: "hidden",
-    backgroundColor: C.bg,
-  },
-  staticRootTabUnderlay: {
-    ...StyleSheet.absoluteFillObject,
-    width: "100%",
-    height: "100%",
-    zIndex: 0,
-    backgroundColor: C.bg,
-  },
-  staticRootTabForeground: {
-    flex: 1,
-    zIndex: 1,
     backgroundColor: C.bg,
   },
   bottomTabAI: {
@@ -13934,17 +16095,20 @@ return StyleSheet.create({
     position: "absolute",
     top: 0,
     left: 0,
-    width: 104,
+    width: 118,
     minHeight: 32,
-    flexDirection: "row",
     alignItems: "center",
-    gap: 4,
-    paddingHorizontal: 9,
-    paddingVertical: 7,
+    justifyContent: "center",
+    paddingHorizontal: 10,
+    paddingVertical: 6,
     borderBottomRightRadius: 10,
     backgroundColor: "#0D0D0B",
     borderWidth: StyleSheet.hairlineWidth,
     borderColor: "rgba(231,188,104,0.45)",
+  },
+  thumbnailBrandLogo: {
+    width: 94,
+    height: 31,
   },
   thumbnailBrandText: {
     color: "#F5F1E8",
@@ -13953,9 +16117,14 @@ return StyleSheet.create({
     fontWeight: "900",
   },
   thumbnailBrandBadgeLarge: {
-    width: 114,
-    minHeight: 42,
-    paddingVertical: 10,
+    width: 136,
+    minHeight: 44,
+    paddingHorizontal: 12,
+    paddingVertical: 7,
+  },
+  thumbnailBrandLogoLarge: {
+    width: 108,
+    height: 36,
   },
   streamingHeroPhotoWash: {
     ...StyleSheet.absoluteFill,
@@ -14046,7 +16215,7 @@ return StyleSheet.create({
     marginBottom: SPACE.xs,
   },
   homeScrollContent: {
-    paddingBottom: 116,
+    paddingBottom: Platform.OS === "ios" ? 220 : 260,
   },
   heroDot: {
     width: 6,
@@ -14530,6 +16699,9 @@ return StyleSheet.create({
     minHeight: 52, paddingLeft: 14, paddingRight: 4, paddingVertical: 4,
     borderWidth: 1, borderColor: C.isDark ? "rgba(255,255,255,0.08)" : C.border,
   },
+  courseListSearchTablet: {
+    marginHorizontal: 0,
+  },
   searchInput: { flex: 1, minHeight: MIN_TOUCH_TARGET, ...TYPE.body, color: C.text },
   searchClearButton: { width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, alignItems: "center", justifyContent: "center", borderRadius: MIN_TOUCH_TARGET / 2 },
 courseListCard: {
@@ -14544,6 +16716,22 @@ courseListCard: {
   courseListThumbText: { color: "#fff", fontWeight: "900", fontSize: 22 },
 
   // CourseList vertical cards
+  courseListViewportTablet: {
+    marginBottom: Platform.OS === "ios" ? 118 : 132,
+  },
+  courseListContent: {
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    gap: 16,
+    paddingBottom: Platform.OS === "ios" ? 112 : 118,
+  },
+  courseListTabletContent: {
+    width: "100%",
+    maxWidth: 920,
+    alignSelf: "center",
+    paddingHorizontal: 0,
+    paddingBottom: 16,
+  },
   clCard: {
     backgroundColor: C.cardBg, borderRadius: RADIUS.lg, overflow: "hidden",
     borderWidth: 1, borderColor: C.border,
@@ -14583,33 +16771,6 @@ courseListCard: {
     borderWidth: 1, borderColor: C.border,
     ...ELEVATION.hairline,
   },
-  coursePlaylistLoadingCard: {
-    minHeight: 76,
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 14,
-    padding: 16,
-    borderRadius: RADIUS.lg,
-    backgroundColor: C.cardBg,
-    borderWidth: 1,
-    borderColor: C.border,
-  },
-  coursePlaylistLoadingTitle: { ...TYPE.bodyMedium, color: C.text, fontWeight: "900" },
-  coursePlaylistLoadingText: { ...TYPE.caption, color: C.textSub, marginTop: 3 },
-  coursePlaylistErrorCard: {
-    minHeight: 240,
-    alignItems: "center",
-    justifyContent: "center",
-    gap: 8,
-    padding: 24,
-    borderRadius: RADIUS.lg,
-    backgroundColor: C.cardBg,
-    borderWidth: 1,
-    borderColor: C.border,
-  },
-  coursePlaylistSkeletonRow: { opacity: 0.72 },
-  coursePlaylistSkeletonBlock: { backgroundColor: C.border },
-  coursePlaylistSkeletonLine: { height: 12, borderRadius: 6, backgroundColor: C.border },
   courseDescriptionCard: {
     backgroundColor: C.cardBg, borderRadius: RADIUS.lg, padding: 16,
     borderWidth: 1, borderColor: C.isDark ? "rgba(255,255,255,0.08)" : C.border,
@@ -14649,6 +16810,11 @@ courseListCard: {
     borderWidth: 1,
     borderColor: C.border,
     paddingTop: 10,
+  },
+  courseNotesSheetTablet: {
+    width: "100%",
+    maxWidth: 760,
+    alignSelf: "center",
   },
   courseNotesHandle: {
     width: 38,
@@ -14712,10 +16878,25 @@ courseListCard: {
   courseResourceTitle: { flex: 1, ...TYPE.bodyMedium, color: C.text },
   videoRowTitle: { flex: 1, ...TYPE.bodyMedium, color: C.text },
   videoDownloadButton: {
-    width: MIN_TOUCH_TARGET,
-    height: MIN_TOUCH_TARGET,
+    minWidth: 76,
+    minHeight: MIN_TOUCH_TARGET,
+    paddingHorizontal: 8,
+    paddingVertical: 6,
+    gap: 3,
+    borderRadius: MIN_TOUCH_TARGET / 2,
     alignItems: "center",
     justifyContent: "center",
+    backgroundColor: C.primaryLight,
+    borderWidth: 1,
+    borderColor: C.accentSoft,
+  },
+  videoDownloadButtonText: { color: C.primary, fontSize: 10, fontWeight: "700", textAlign: "center" },
+  videoDownloadButtonBusy: {
+    opacity: 0.78,
+  },
+  videoDownloadButtonDone: {
+    backgroundColor: C.isDark ? "rgba(111,125,82,0.24)" : "#EEF4E8",
+    borderColor: C.success,
   },
   videoThumbSmall: {
     width: 90, height: 56, borderRadius: 8, overflow: "hidden",
@@ -14783,9 +16964,33 @@ courseListCard: {
     marginBottom: 16, overflow: "hidden",
     ...ELEVATION.hairline,
   },
+  profileInfoCardHeader: {
+    minHeight: 52,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "space-between",
+    paddingLeft: 16,
+    paddingRight: 8,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: C.border,
+  },
   profileInfoCardTitle: {
     ...TYPE.label, color: C.textMuted,
-    textTransform: "uppercase", paddingHorizontal: 16, paddingTop: 14, paddingBottom: 10,
+    textTransform: "uppercase",
+  },
+  profileInfoEditButton: {
+    minHeight: MIN_TOUCH_TARGET,
+    paddingHorizontal: 10,
+    flexDirection: "row",
+    alignItems: "center",
+    justifyContent: "center",
+    gap: 5,
+  },
+  profileInfoEditText: {
+    color: C.primary,
+    fontSize: 12,
+    lineHeight: 16,
+    fontWeight: "800",
   },
   profileInfoRow: { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 16, paddingVertical: 12 },
   profileInfoRowBorder: { borderBottomWidth: 1, borderBottomColor: C.border },
@@ -14795,6 +17000,150 @@ courseListCard: {
   },
   profileInfoLabel: { fontSize: 11, color: C.textMuted, fontWeight: "600", marginBottom: 1 },
   profileInfoValue: { fontSize: 14, color: C.text, fontWeight: "600" },
+  profileHero: {
+    alignItems: "center",
+    paddingTop: 6,
+    paddingBottom: 22,
+  },
+  profileNameEditor: {
+    marginBottom: 20,
+  },
+  profileNameEditorLabel: {
+    color: C.text,
+    fontSize: 12,
+    fontWeight: "800",
+    marginBottom: 8,
+  },
+  profileNameEditorInput: {
+    minHeight: MIN_TOUCH_TARGET,
+    borderWidth: 1,
+    borderColor: C.border,
+    borderRadius: 12,
+    paddingHorizontal: 14,
+    color: C.text,
+    backgroundColor: C.cardBg,
+    fontSize: 15,
+    fontWeight: "700",
+  },
+  personalDetailsOverlay: {
+    flex: 1,
+    justifyContent: "flex-end",
+    backgroundColor: "rgba(0,0,0,0.52)",
+  },
+  personalDetailsSheet: {
+    width: "100%",
+    flexShrink: 1,
+    backgroundColor: C.white,
+    borderTopLeftRadius: 22,
+    borderTopRightRadius: 22,
+    paddingTop: 18,
+    borderWidth: 1,
+    borderColor: C.border,
+  },
+  personalDetailsHeader: {
+    flexDirection: "row",
+    alignItems: "flex-start",
+    justifyContent: "space-between",
+    gap: 12,
+    paddingHorizontal: 20,
+    paddingBottom: 14,
+    borderBottomWidth: StyleSheet.hairlineWidth,
+    borderBottomColor: C.border,
+  },
+  personalDetailsEyebrow: {
+    ...TYPE.label,
+    color: C.primary,
+    textTransform: "uppercase",
+    marginBottom: 3,
+  },
+  personalDetailsTitle: {
+    ...TYPE.h2,
+    color: C.text,
+  },
+  personalDetailsClose: {
+    width: MIN_TOUCH_TARGET,
+    height: MIN_TOUCH_TARGET,
+    borderRadius: MIN_TOUCH_TARGET / 2,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: C.surface,
+    borderWidth: 1,
+    borderColor: C.border,
+  },
+  personalDetailsScroll: {
+    flexShrink: 1,
+  },
+  personalDetailsContent: {
+    paddingHorizontal: 20,
+    paddingTop: 16,
+    paddingBottom: Platform.OS === "ios" ? 92 : 76,
+  },
+  personalDetailsGenderRow: {
+    flexDirection: "row",
+    gap: 8,
+  },
+  personalDetailsReadOnly: {
+    minHeight: 44,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 8,
+    paddingHorizontal: 12,
+    paddingVertical: 10,
+    borderRadius: 12,
+    backgroundColor: C.lightGray,
+    borderWidth: 1,
+    borderColor: C.border,
+  },
+  personalDetailsReadOnlyText: {
+    flex: 1,
+    color: C.textMuted,
+    fontSize: 12,
+    lineHeight: 17,
+    fontWeight: "600",
+  },
+  personalDetailsActions: {
+    flexDirection: "row",
+    gap: 10,
+    paddingTop: 18,
+    borderTopWidth: StyleSheet.hairlineWidth,
+    borderTopColor: C.border,
+    backgroundColor: C.white,
+    marginTop: 18,
+  },
+  personalDetailsActionButton: {
+    flex: 1,
+    minWidth: 0,
+  },
+  themeCard: {
+    backgroundColor: C.cardBg, borderRadius: RADIUS.lg, borderWidth: 1, borderColor: C.border,
+    padding: 14, marginBottom: 16,
+    ...ELEVATION.hairline,
+  },
+  themeCardHeader: { minHeight: 38, flexDirection: "row", alignItems: "center", gap: 12, marginBottom: 12 },
+  themeTitle: { fontSize: 14, color: C.text, fontWeight: "800" },
+  themeSubtitle: { fontSize: 11, lineHeight: 15, color: C.textMuted, fontWeight: "600", marginTop: 1 },
+  themeResolvedBadge: {
+    minHeight: 28, paddingHorizontal: 10, borderRadius: 14,
+    alignItems: "center", justifyContent: "center",
+    backgroundColor: C.primaryLight, borderWidth: 1, borderColor: C.border,
+  },
+  themeResolvedBadgeText: { color: C.primary, fontSize: 11, fontWeight: "800" },
+  themeToggle: {
+    flexDirection: "row", backgroundColor: C.lightGray, borderRadius: 12,
+    padding: 4, borderWidth: 1, borderColor: C.border, gap: 4,
+  },
+  themeOption: {
+    flex: 1, minHeight: MIN_TOUCH_TARGET, borderRadius: 9,
+    flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 6,
+    paddingHorizontal: 6,
+  },
+  themeOptionActive: {
+    backgroundColor: C.primary,
+    shadowColor: C.primary, shadowOpacity: 0.18, shadowRadius: 5,
+    shadowOffset: { width: 0, height: 2 }, elevation: 2,
+  },
+  themeOptionText: { color: C.textSub, fontSize: 12, fontWeight: "800" },
+  themeOptionTextActive: { color: C.onPrimary },
   profileAvatarLg: {
     width: 90, height: 90, borderRadius: 45,
     backgroundColor: C.primary, alignItems: "center", justifyContent: "center",
@@ -14902,10 +17251,6 @@ courseListCard: {
     backgroundColor: "#050505",
     borderBottomWidth: StyleSheet.hairlineWidth,
     borderBottomColor: "rgba(255,255,255,0.12)",
-    paddingTop: Platform.OS === "android" ? Math.max(ANDROID_STATUS_BAR_INSET + 18, 42) : 0,
-  },
-  aiTopSafeEmbedded: {
-    paddingTop: 0,
   },
   aiTopHeader: {
     minHeight: 58,
@@ -15121,11 +17466,18 @@ courseListCard: {
   aiStatusOnline: { backgroundColor: C.success },
   aiStatusOffline: { backgroundColor: C.warning },
   aiMessages: {
+    flexGrow: 1,
     paddingHorizontal: 16, paddingTop: 16, paddingBottom: 18,
   },
+  aiMessagesRootInset: {
+    paddingBottom: Platform.OS === "ios" ? 188 : 164,
+  },
+  aiMessagesCourseInset: {
+    paddingBottom: Platform.OS === "ios" ? 132 : 112,
+  },
   aiKeyboardArea: { flex: 1, minHeight: 0 },
-  aiKeyboardAreaWithNav: { marginBottom: Platform.OS === "ios" ? 98 : 82 },
-  aiMessageList: { flex: 1, minHeight: 0, overflow: "hidden" },
+  aiKeyboardAreaWithNav: { marginBottom: Platform.OS === "ios" ? 118 : 108 },
+  aiMessageList: { flex: 1, minHeight: 0 },
   aiMessageRow: {
     flexDirection: "row", alignItems: "flex-end", gap: 8,
     marginBottom: 12,
@@ -15152,6 +17504,7 @@ courseListCard: {
   aiBubbleTextUser: { color: C.onPrimary, fontWeight: "600" },
   aiMarkdownStrong: { fontWeight: "900" },
   aiMarkdownEmphasis: { fontStyle: "italic" },
+  aiMarkdownCode: { fontFamily: Platform.OS === "ios" ? "Menlo" : "monospace" },
   aiWelcomeScroll: {
     flex: 1,
     minHeight: 0,
@@ -15213,7 +17566,7 @@ courseListCard: {
     borderWidth: 1,
     borderColor: "rgba(255,255,255,0.1)",
   },
-  aiComposerStandalone: { paddingBottom: Platform.OS === "ios" ? 28 : 10 },
+  aiComposerStandalone: { paddingBottom: 10 },
   aiComposerRow: {
     flexDirection: "row",
     alignItems: "flex-end",
@@ -15261,31 +17614,15 @@ courseListCard: {
 
   // Video Player
   centered: { flex: 1, alignItems: "center", justifyContent: "center", backgroundColor: C.bg },
+  reelsSafeFrame: {
+    flex: 1,
+    paddingTop: IOS_REELS_SAFE_TOP,
+    paddingBottom: IOS_REELS_SAFE_BOTTOM,
+    backgroundColor: "#000",
+  },
+  reelItem: { position: "relative", width: "100%", overflow: "hidden", backgroundColor: "#000" },
   player: { width: "100%", flexGrow: 0, flexShrink: 0, position: "relative", overflow: "hidden", backgroundColor: "#000" },
   nativeVideoBalancedFill: { transform: [{ scale: 0.98 }] },
-  playerFirstFrameCover: {
-    ...StyleSheet.absoluteFillObject,
-    zIndex: 2,
-    alignItems: "center",
-    justifyContent: "center",
-    backgroundColor: "#050505",
-  },
-  playerFirstFrameScrim: {
-    ...StyleSheet.absoluteFillObject,
-    backgroundColor: "rgba(0,0,0,0.42)",
-  },
-  playerFirstFrameLoader: {
-    flexDirection: "row",
-    alignItems: "center",
-    gap: 9,
-    paddingHorizontal: 14,
-    paddingVertical: 9,
-    borderRadius: 18,
-    backgroundColor: "rgba(9,9,9,0.72)",
-    borderWidth: StyleSheet.hairlineWidth,
-    borderColor: "rgba(231,188,104,0.48)",
-  },
-  playerFirstFrameText: { color: "#F5F1E8", fontSize: 12, fontWeight: "800" },
   suspendedVideoSurface: {
     ...StyleSheet.absoluteFillObject,
     alignItems: "center",
@@ -15329,9 +17666,9 @@ courseListCard: {
     borderWidth: 1, borderColor: "rgba(255,255,255,0.12)",
     zIndex: 20,
   },
-  tapLeft:   { position: "absolute", left: 0,   top: 0, bottom: 50, width: "38%", zIndex: 30, elevation: 30 },
-  tapCenter: { position: "absolute", left: "38%", top: 0, bottom: 50, width: "24%", zIndex: 30, elevation: 30 },
-  tapRight:  { position: "absolute", right: 0,  top: 0, bottom: 50, width: "38%", zIndex: 30, elevation: 30 },
+  tapLeft:   { position: "absolute", left: 0,   top: 0, bottom: 96, width: "32%", zIndex: 5, elevation: 5 },
+  tapCenter: { position: "absolute", left: "32%", top: 0, bottom: 96, width: "36%", zIndex: 5, elevation: 5 },
+  tapRight:  { position: "absolute", right: 0, top: 0, bottom: 96, width: "32%", zIndex: 5, elevation: 5 },
   holdSpeedIndicator: {
     position: "absolute",
     top: "46%",
@@ -15380,11 +17717,35 @@ courseListCard: {
     height: "78%", paddingTop: 10, borderWidth: 1, borderColor: "rgba(255,255,255,0.12)",
   },
   descriptionHandle: { width: 38, height: 4, borderRadius: 2, backgroundColor: "rgba(255,255,255,0.35)", alignSelf: "center", marginBottom: 12 },
-  descriptionHeader: { flexDirection: "row", alignItems: "center", gap: 12, paddingHorizontal: 18, paddingBottom: 12 },
-  descriptionTitle: { flex: 1, color: "#fff", fontSize: 16, fontWeight: "800", lineHeight: 21 },
+  descriptionHeader: { flexDirection: "row", alignItems: "flex-start", gap: 12, paddingHorizontal: 18, paddingBottom: 16 },
+  descriptionHeaderText: { flex: 1, minWidth: 0 },
+  descriptionEyebrow: { color: C.primary, fontSize: 11, lineHeight: 15, fontWeight: "900", textTransform: "uppercase", marginBottom: 3 },
+  descriptionTitle: { color: "#fff", fontSize: 15, fontWeight: "900", lineHeight: 22, paddingBottom: 2, flexShrink: 1 },
   descriptionClose: { width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, borderRadius: MIN_TOUCH_TARGET / 2, backgroundColor: "rgba(255,255,255,0.12)", alignItems: "center", justifyContent: "center" },
   descriptionScroll: { flex: 1, minHeight: 0 },
   descriptionContent: { paddingHorizontal: 18, paddingBottom: 28, gap: 14 },
+  descriptionSummaryCard: {
+    borderRadius: 16,
+    padding: 14,
+    borderWidth: 1,
+    borderColor: "rgba(224,172,69,0.28)",
+    backgroundColor: "rgba(224,172,69,0.1)",
+    gap: 10,
+  },
+  descriptionMetaRow: { flexDirection: "row", flexWrap: "wrap", gap: 8 },
+  descriptionMetaPill: {
+    minHeight: 28,
+    paddingHorizontal: 10,
+    borderRadius: 14,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 6,
+    backgroundColor: "rgba(0,0,0,0.28)",
+    borderWidth: 1,
+    borderColor: "rgba(255,255,255,0.11)",
+  },
+  descriptionMetaText: { color: "#fff", fontSize: 11, lineHeight: 15, fontWeight: "900" },
+  descriptionSummaryText: { color: "rgba(255,255,255,0.88)", fontSize: 13, lineHeight: 20, fontWeight: "600" },
   descriptionBody: { color: "#F5F5F5", fontSize: 16, lineHeight: 25 },
   lessonNotesSheet: {
     backgroundColor: "rgba(14,14,14,0.97)", borderTopLeftRadius: 18, borderTopRightRadius: 18,
@@ -15463,7 +17824,7 @@ courseListCard: {
   lecturePickerTabTextActive: { color: "#fff" },
   lecturePickerList: { flex: 1 },
   lecturePickerContent: { paddingHorizontal: 14, paddingBottom: 18, gap: 8 },
-  lecturePickerGridRow: { justifyContent: "space-between", marginBottom: 8 },
+  lecturePickerGridRow: { justifyContent: "flex-start", columnGap: 8 },
   lecturePickerTile: {
     alignItems: "center",
     justifyContent: "flex-start",
@@ -15511,14 +17872,41 @@ courseListCard: {
     width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET,
     alignItems: "center", justifyContent: "center",
   },
+  webPlayerLecturePill: {
+    minHeight: 34,
+    maxWidth: "58%",
+    minWidth: 0,
+    paddingHorizontal: 9,
+    borderRadius: 17,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 5,
+  },
   webPlayerLectureLabel: {
     color: C.primary,
     fontSize: 13,
     fontWeight: "900",
-    maxWidth: 170,
+    flexShrink: 1,
+    minWidth: 0,
+  },
+  webPlayerOfflineBadge: {
+    flexShrink: 0,
+    minHeight: 22,
+    flexDirection: "row",
+    alignItems: "center",
+    gap: 3,
+    paddingHorizontal: 6,
+    borderRadius: 11,
+    backgroundColor: "rgba(224,172,69,0.92)",
+  },
+  webPlayerOfflineText: {
+    color: "#fff",
+    fontSize: 10,
+    lineHeight: 13,
+    fontWeight: "900",
   },
   webPlayerSideRail: {
-    position: "absolute", right: 10, bottom: 178, zIndex: 22,
+    position: "absolute", right: 10, bottom: 178, zIndex: 90, elevation: 90,
     alignItems: "center", gap: 10,
   },
   webPlayerRailBtn: {
@@ -15540,6 +17928,12 @@ courseListCard: {
   webPlayerMeta: {
     position: "absolute", left: 16, right: 82, bottom: 112, zIndex: 11,
   },
+  webPlayerMetaButton: {
+    alignSelf: "flex-start",
+    maxWidth: "100%",
+    paddingVertical: 5,
+    paddingRight: 8,
+  },
   webPlayerTitle: {
     color: "#fff",
     fontSize: 15,
@@ -15559,21 +17953,59 @@ courseListCard: {
     textShadowOffset: { width: 0, height: 1 },
     textShadowRadius: 4,
   },
-  muteButton: {
-    position: "absolute", bottom: 18, left: 66,
-    width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, alignItems: "center", justifyContent: "center",
-    backgroundColor: "rgba(0,0,0,0.56)", borderRadius: 6, zIndex: 14,
+  playerEdgeBackStrip: {
+    position: "absolute",
+    top: 92,
+    bottom: 118,
+    width: PLAYER_EDGE_BACK_STRIP_WIDTH,
+    zIndex: 76,
+    elevation: 76,
+    justifyContent: "center",
+  },
+  playerEdgeBackStripLeft: { left: 0, alignItems: "flex-start" },
+  playerEdgeBackCue: {
+    width: 42,
+    height: 42,
+    borderRadius: 21,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(16,16,18,0.78)",
+    borderWidth: StyleSheet.hairlineWidth,
+    borderColor: "rgba(255,255,255,0.28)",
+    shadowColor: "#000",
+    shadowOpacity: 0.28,
+    shadowRadius: 9,
+    shadowOffset: { width: 0, height: 4 },
+  },
+  volumeControl: {
+    position: "absolute",
+    bottom: 18,
+    left: 66,
+    width: MIN_TOUCH_TARGET,
+    height: MIN_TOUCH_TARGET,
+    alignItems: "center",
+    justifyContent: "center",
+    backgroundColor: "rgba(0,0,0,0.56)",
+    borderRadius: MIN_TOUCH_TARGET / 2,
+    zIndex: 14,
+  },
+  volumeIconButton: {
+    width: MIN_TOUCH_TARGET,
+    height: MIN_TOUCH_TARGET,
+    alignItems: "center",
+    justifyContent: "center",
+    borderRadius: MIN_TOUCH_TARGET / 2,
   },
   playPauseButton: {
     position: "absolute", bottom: 18, left: 14,
-    width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, borderRadius: 6,
+    width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, borderRadius: MIN_TOUCH_TARGET / 2,
     backgroundColor: "rgba(0,0,0,0.56)",
     alignItems: "center", justifyContent: "center", zIndex: 16,
   },
   speedButton: {
     position: "absolute", bottom: 18, left: 14,
     minWidth: MIN_TOUCH_TARGET, minHeight: MIN_TOUCH_TARGET, alignItems: "center", justifyContent: "center",
-    backgroundColor: "rgba(0,0,0,0.56)", paddingHorizontal: 10, borderRadius: 6, zIndex: 14,
+    backgroundColor: "rgba(0,0,0,0.56)", paddingHorizontal: 10, borderRadius: 14, zIndex: 14,
   },
   speedButtonText: { color: "#fff", fontWeight: "700", fontSize: 13 },
   speedPicker: {
@@ -15588,7 +18020,7 @@ courseListCard: {
     position: "absolute", bottom: 18, right: 14,
     minWidth: MIN_TOUCH_TARGET, minHeight: MIN_TOUCH_TARGET,
     flexDirection: "row", alignItems: "center", justifyContent: "center", gap: 4,
-    backgroundColor: "rgba(0,0,0,0.56)", paddingHorizontal: 10, borderRadius: 6, zIndex: 14,
+    backgroundColor: "rgba(0,0,0,0.56)", paddingHorizontal: 10, borderRadius: 14, zIndex: 14,
   },
   speedOption: { minHeight: MIN_TOUCH_TARGET, paddingHorizontal: 20, alignItems: "center", justifyContent: "center" },
   speedOptionActive: { backgroundColor: "rgba(255,255,255,0.2)" },
@@ -15599,7 +18031,8 @@ courseListCard: {
     right: 20,
     bottom: 94,
     maxHeight: "70%",
-    zIndex: 24,
+    zIndex: 40,
+    elevation: 40,
     borderRadius: 14,
     paddingHorizontal: 14,
     paddingTop: 14,
@@ -15619,7 +18052,7 @@ courseListCard: {
     borderBottomColor: "rgba(255,255,255,0.22)",
   },
   playerSettingsTitle: { color: "#fff", fontSize: 13, fontWeight: "900" },
-  playerSettingsClose: { width: 32, height: 32, alignItems: "center", justifyContent: "center" },
+  playerSettingsClose: { width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, alignItems: "center", justifyContent: "center", marginRight: -6 },
   playerSettingsSection: {
     paddingTop: 12,
     paddingBottom: 10,
@@ -15665,7 +18098,7 @@ courseListCard: {
   playerSwitchThumbActive: { backgroundColor: "#fff" },
   playerSettingsButton: {
     position: "absolute", bottom: 18, right: 66,
-    width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, borderRadius: 7,
+    width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, borderRadius: MIN_TOUCH_TARGET / 2,
     alignItems: "center", justifyContent: "center",
     backgroundColor: "rgba(0,0,0,0.56)",
     borderWidth: 1,
@@ -15676,15 +18109,6 @@ courseListCard: {
     borderColor: C.primary,
     borderWidth: 2,
     backgroundColor: "rgba(224,172,69,0.18)",
-  },
-  playerExpandButton: {
-    position: "absolute", bottom: 18, right: 14,
-    width: MIN_TOUCH_TARGET, height: MIN_TOUCH_TARGET, borderRadius: 7,
-    alignItems: "center", justifyContent: "center",
-    backgroundColor: "rgba(0,0,0,0.56)",
-    borderWidth: 1,
-    borderColor: "rgba(255,255,255,0.18)",
-    zIndex: 16,
   },
   timeDisplay: { position: "absolute", bottom: 82, left: 0, right: 0, alignItems: "center", zIndex: 12 },
   timeText: { color: "#fff", fontSize: 12, fontWeight: "600", textShadowColor: "rgba(0,0,0,0.8)", textShadowOffset: { width: 0, height: 1 }, textShadowRadius: 3 },
@@ -15900,3 +18324,14 @@ courseListCard: {
 }
 
 let s = createStyles(C);
+
+function applyAppTheme(mode, systemScheme) {
+  const resolvedMode = resolveThemeMode(mode, systemScheme);
+  const nextTheme = getTheme(resolvedMode);
+  Object.keys(C).forEach(key => delete C[key]);
+  Object.assign(C, nextTheme);
+  HOME_PALETTE = buildHomePalette(C);
+  homeStyles = createHomeStyles(HOME_PALETTE);
+  s = createStyles(C);
+  return resolvedMode;
+}

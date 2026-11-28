@@ -24,16 +24,41 @@ function mockApi(config = pricing, eligible = true) {
 }
 beforeEach(() => { localStorage.clear(); sessionStorage.clear(); localStorage.setItem('edunexAccessToken', 'token'); window.history.replaceState(null, '', '/payment?plan=annual'); vi.clearAllMocks(); });
 afterEach(() => { cleanup(); vi.unstubAllGlobals(); delete window.EduNex; });
-it('pricing page only offers the monthly subscription', () => {
+it('pricing page shows the one-rupee trial followed by only the monthly subscription', async () => {
+  mockApi();
   render(<PricingPage />);
-  expect(screen.getByRole('heading', { name: 'Monthly subscription' })).toBeTruthy();
+  expect(await screen.findByRole('heading', { name: '24-hour trial' })).toBeTruthy();
+  expect(screen.getAllByText(/₹499\/month/).length).toBeGreaterThan(0);
   expect(screen.queryByText(/annual|yearly|4,999/i)).toBeNull();
   expect(screen.getAllByRole('link', { name: /Continue with UPI/ })).toHaveLength(2);
+});
+it('PhonePe Standard AutoPay marketing checkout creates a recurring trial and redirects', async () => {
+  localStorage.clear();
+  sessionStorage.setItem('skillomateMarketingOnboardingToken', 'onboarding-token');
+  window.history.replaceState(null, '', '/payment?flow=marketing-onboarding');
+  const fetcher = mockApi({ gateway: 'phonepe', autoRenewEnabled: true, trialAmountPaise: 100, subscriptionAmountPaise: 49900, trialHours: 24 });
+  const original = fetcher.getMockImplementation();
+  fetcher.mockImplementation((url, options) => url === '/api/onboarding/checkout'
+    ? Promise.resolve(response({ error: 'Standard checkout stopped for test.' }, 503))
+    : original(url, options));
+  render(<PaymentPage />);
+  await screen.findByText('Standard checkout stopped for test.');
+  const checkout = fetcher.mock.calls.find(([url]) => url === '/api/onboarding/checkout');
+  expect(JSON.parse(checkout[1].body)).toMatchObject({ paymentType: 'trial', mandateConsent: true });
+  expect(screen.getByText(/PhonePe/)).toBeTruthy();
+  expect(openRazorpay).not.toHaveBeenCalled();
+});
+it('PhonePe pricing shows the one-time payment and no renewal', async () => {
+  mockApi({ gateway: 'phonepe', oneTimeAmountPaise: 29900, accessDays: 30 });
+  render(<PricingPage />);
+  expect(await screen.findByRole('heading', { name: '30-day access' })).toBeTruthy();
+  expect(screen.getByText(/no mandate or automatic renewal/i)).toBeTruthy();
+  expect(screen.queryByText(/₹499\/month/i)).toBeNull();
 });
 it('legacy annual checkout links fall back to monthly Razorpay checkout', async () => {
   const fetcher = mockApi(pricing, false); render(<PaymentPage />);
   await screen.findByText("Payment Successful");
-  expect(JSON.parse(fetcher.mock.calls.find(([url]) => url.endsWith('/initiate-trial'))[1].body)).toEqual({ paymentType: 'monthly', mandateConsent: true });
+  expect(JSON.parse(fetcher.mock.calls.find(([url]) => url.endsWith('/initiate-trial'))[1].body)).toMatchObject({ paymentType: 'monthly', mandateConsent: true });
   expect(window.location.search).toBe('?plan=monthly');
   expect(openRazorpay).toHaveBeenCalledTimes(1);
   expect(screen.queryByText('Choose your billing plan')).toBeNull();
@@ -78,24 +103,48 @@ it('annual renewal cancellation requires confirmation and keeps the paid expiry 
   expect(api.mock.calls.filter(([url]) => url.endsWith('/cancel-subscription'))).toHaveLength(1);
 });
 
-it('never navigates to a legacy payment URL', async () => {
-  const fetcher = mockApi();
-  fetcher.mockImplementation(async (url) => {
-    if (url.endsWith('/config')) return response(pricing);
-    if (url.endsWith('/subscription-status')) return response({ accessGranted: false });
-    return response({ gateway: 'phonepe', redirectUrl: 'https://example.test/pay' });
-  });
+it('normal payment links do not show the marketing ₹299 one-time checkout', async () => {
+  window.history.replaceState(null, '', '/payment?plan=trial');
+  const fetcher = mockApi({ gateway: 'phonepe', oneTimeAmountPaise: 29900, accessDays: 30 });
   render(<PaymentPage />);
-  await screen.findByText('Secure checkout is unavailable. Please try again later.');
+  await screen.findByText('Payment Successful');
+  expect(screen.queryByRole('button', { name: 'Pay ₹299 once' })).toBeNull();
+  expect(screen.queryByText(/does not renew automatically/)).toBeNull();
+  expect(JSON.parse(fetcher.mock.calls.find(([url]) => url.endsWith('/initiate-trial'))[1].body)).toMatchObject({ paymentType: 'trial', mandateConsent: true });
   expect(window.location.pathname).toBe('/payment');
+  expect(openRazorpay).toHaveBeenCalledTimes(1);
+});
+it('marketing checkout blocks retired one-time PhonePe configuration', async () => {
+  localStorage.clear();
+  sessionStorage.setItem('skillomateMarketingOnboardingToken', 'onboarding-token');
+  window.history.replaceState(null, '', '/payment?flow=marketing-onboarding');
+  const fetcher = mockApi({ gateway: 'phonepe', oneTimeAmountPaise: 29900, accessDays: 30 });
+  render(<PaymentPage />);
+  await screen.findByText('PhonePe AutoPay is unavailable. Please retry later.');
+  expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/checkout') || url.endsWith('/initiate-trial'))).toHaveLength(0);
   expect(openRazorpay).not.toHaveBeenCalled();
-  expect(localStorage.getItem('edunexHasCourseAccess')).toBeNull();
+});
+
+it('monthly unlock page shows ₹499 without one-time provider copy', async () => {
+  window.history.replaceState(null, '', '/payment?plan=monthly');
+  const fetcher = mockApi({ gateway: 'phonepe', oneTimeAmountPaise: 29900, subscriptionAmountPaise: 49900, accessDays: 30 });
+  const original = fetcher.getMockImplementation();
+  fetcher.mockImplementation((url, options) => url.endsWith('/initiate-trial')
+    ? Promise.resolve(response({ error: 'Checkout unavailable.' }, 503))
+    : original(url, options));
+  render(<PaymentPage />);
+  await screen.findByText('Checkout unavailable.');
+  expect(screen.getByRole('heading', { level: 2 }).textContent).toBe('₹499/month');
+  expect(screen.getByText(/Start monthly access to unlock the full course library/)).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Try ₹499/month' })).toBeTruthy();
+  expect(screen.queryByText(/PhonePe/i)).toBeNull();
+  expect(screen.queryByText(/₹299/)).toBeNull();
 });
 it('keeps provider failures on the paywall with a retry action', async () => {
   mockApi(); openRazorpay.mockRejectedValueOnce(new Error('Payment failed.'));
   render(<PaymentPage />);
   await screen.findByText('Payment failed.');
-  expect(screen.getByRole('button', { name: 'Try Razorpay Again' })).toBeTruthy();
+  expect(screen.getByRole('button', { name: 'Try ₹499/month' })).toBeTruthy();
   expect(localStorage.getItem('edunexHasCourseAccess')).toBeNull();
 });
 it('does not grant access or start another payment when verification is unavailable', async () => {
@@ -110,6 +159,34 @@ it('does not grant access or start another payment when verification is unavaila
   expect(localStorage.getItem('edunexHasCourseAccess')).toBeNull();
   expect(screen.queryByText('Payment Successful')).toBeNull();
 });
+it('resumes the same PhonePe checkout after the learner closes it', async () => {
+  window.history.replaceState(null, '', '/payment?plan=monthly');
+  const fetcher = mockApi({ gateway: 'phonepe', autoRenewEnabled: true, subscriptionAmountPaise: 49900 }, false);
+  const original = fetcher.getMockImplementation();
+  fetcher.mockImplementation((url, options) => url.endsWith('/subscription-status')
+    ? Promise.resolve(response({ status: 'trial', accessGranted: true, autoRenewEnabled: false, pendingCheckout: true, checkoutResumable: true, mandateStatus: 'PENDING', trialEligible: false }))
+    : url.endsWith('/initiate-trial')
+      ? Promise.resolve(response({ error: 'Redirect stopped for test.' }, 503))
+      : original(url, options));
+  render(<PaymentPage />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Resume PhonePe checkout' }));
+  await screen.findByText('Redirect stopped for test.');
+  expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/initiate-trial'))).toHaveLength(1);
+  expect(screen.queryByText('Payment Successful')).toBeNull();
+});
+it('does not mistake existing trial access for a successful pending checkout', async () => {
+  window.history.replaceState(null, '', '/payment?plan=monthly');
+  const fetcher = mockApi({ gateway: 'phonepe', autoRenewEnabled: true, subscriptionAmountPaise: 49900 }, false);
+  const original = fetcher.getMockImplementation();
+  fetcher.mockImplementation((url, options) => url.endsWith('/subscription-status')
+    ? Promise.resolve(response({ status: 'trial', accessGranted: true, autoRenewEnabled: false, pendingCheckout: true, mandateStatus: 'PENDING', trialEligible: false }))
+    : original(url, options));
+  render(<PaymentPage />);
+  fireEvent.click(await screen.findByRole('button', { name: 'Check payment status' }));
+  await screen.findByText(/Still waiting for payment confirmation/);
+  expect(screen.queryByText('Payment Successful')).toBeNull();
+  expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/initiate-trial'))).toHaveLength(0);
+});
 it('explicit trial links retain the advertised one-rupee offer', async () => {
   window.history.replaceState(null, '', '/payment?plan=trial');
   const fetcher = mockApi(); render(<PaymentPage />);
@@ -121,6 +198,32 @@ it('opens monthly checkout directly for a trial-used account', async () => {
  window.history.replaceState(null, '', '/payment'); const fetcher = mockApi(pricing, false); render(<PaymentPage />);
  await waitFor(() => expect(openRazorpay).toHaveBeenCalledTimes(1));
  expect(JSON.parse(fetcher.mock.calls.find(([url]) => url.endsWith('/initiate-trial'))[1].body).paymentType).toBe('monthly');
+});
+it('does not label an active trial without a mandate as premium access', async () => {
+ window.history.replaceState(null, '', '/payment?plan=monthly');
+ const fetcher = mockApi({ gateway: 'phonepe', autoRenewEnabled: true, subscriptionAmountPaise: 49900 }, false);
+ const original = fetcher.getMockImplementation();
+ fetcher.mockImplementation((url, options) => url.endsWith('/subscription-status')
+   ? Promise.resolve(response({ status: 'trial', subscriptionStatus: 'trial', accessGranted: true, hasActiveAccess: true, autoRenewEnabled: false, trialEligible: false }))
+   : url.endsWith('/initiate-trial')
+     ? Promise.resolve(response({ error: 'Checkout stopped for test.' }, 503))
+     : original(url, options));
+ render(<PaymentPage />);
+ await screen.findByText('Checkout stopped for test.');
+ expect(screen.queryByText('Premium access is active')).toBeNull();
+ expect(JSON.parse(fetcher.mock.calls.find(([url]) => url.endsWith('/initiate-trial'))[1].body)).toMatchObject({ paymentType: 'monthly' });
+});
+it('describes a trial with an existing recurring mandate accurately', async () => {
+ window.history.replaceState(null, '', '/payment?plan=monthly');
+ const fetcher = mockApi({ gateway: 'phonepe', autoRenewEnabled: true, subscriptionAmountPaise: 49900 }, false);
+ const original = fetcher.getMockImplementation();
+ fetcher.mockImplementation((url, options) => url.endsWith('/subscription-status')
+   ? Promise.resolve(response({ status: 'trial', accessGranted: true, autoRenewEnabled: true, trialEligible: false }))
+   : original(url, options));
+ render(<PaymentPage />);
+ expect(await screen.findByText('Trial subscription is active')).toBeTruthy();
+ expect(screen.getByText(/monthly renewal is already set up/i)).toBeTruthy();
+ expect(fetcher.mock.calls.filter(([url]) => url.endsWith('/initiate-trial'))).toHaveLength(0);
 });
 it('blocks purchasing when eligibility could not be checked', async () => {
  const fetcher = mockApi(); const original = fetcher.getMockImplementation();

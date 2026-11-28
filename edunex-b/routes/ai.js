@@ -1,23 +1,135 @@
 const express = require('express');
 const crypto = require('node:crypto');
+const mongoose = require('mongoose');
 const Course = require('../models/Course');
-const User = require('../models/User');
 const AiTutorSession = require('../models/AiTutorSession');
 const AiResponseReport = require('../models/AiResponseReport');
+const { tutorUnavailable } = require('../services/tutorAvailability');
 const { requireCompatibleAuth } = require('../middleware/compatAuth');
-const { FAL_API_KEY, compactText, sanitizeHistory, buildContext, callFalOpenRouter, builtInCourseGuide, cleanLearnerReply, OUT_OF_SCOPE_REPLY } = require('../services/aiTutorService');
 const {
-  AI_CONSENT_POLICY_VERSION,
-  AI_PROVIDER_VERSION,
-  PROVIDER_NAMES,
+  FAL_API_KEY,
+  compactText,
+  sanitizeHistory,
+  buildContext,
+  loadLearnerContext,
+  learnerContextDirectReply,
+  callFalOpenRouter,
+  builtInCourseGuide,
+  selectedLessonSummary,
+  cleanLearnerReply,
+  aiFilmmakingDirectReply,
+  resolveRequestedCourseScope,
+  resolveConversationState,
+  aiFilmmakingTemplateIdForReply,
+  skillomatePlanDirectReply,
+  skillomatePlatformDirectReply,
+  classifyBillingIntent,
+  OUT_OF_SCOPE_REPLY,
+  productTutorReply,
+  productCourseDomain,
+  productAccessReply,
+  validateProductReply,
+  isProductKnowledge,
+  productFallbackNotice,
+  packFor, packDirectReply, validatePackReply,
+  assessTaskResponse, taskLimitation,
+} = require('../services/aiTutorService');
+const {
   checkAiInput,
-  consentIsCurrent,
   responseHash,
   sanitizeAiOutput,
 } = require('../services/aiCompliance');
 const router = express.Router();
-const AI_USER_PROJECTION = '+activeSessionId +activeSessions +aiConsentGranted +aiConsentPolicyVersion +aiConsentProviderVersion +aiConsentDecidedAt';
+const AI_USER_PROJECTION = '+activeSessionId +activeSessions fullName email mobileNumber isMobileVerified isEmailVerified age gender avatar subscriptionStatus subscriptionExpiry isOnTrial purchasedCourses courseEntitlements wishlist courseProgress createdAt lastActiveAt lastLoginAt loginCount';
 const aiRateState = new Map();
+const { readConsent, requireAiConsent, saveConsent } = require('../services/aiConsent');
+
+function consentFailure(res, error) {
+  return res.status(error.statusCode || 503).json({
+    error: error.statusCode ? error.message : 'AI privacy settings are unavailable. Please try again.',
+    code: error.code || 'AI_CONSENT_UNAVAILABLE',
+  });
+}
+function callConsentedProvider(req, options) {
+  return callFalOpenRouter({ ...options, beforeRequest: () => requireAiConsent(req.compatAuth?.userId) });
+}
+
+function aiMessageRecord(role, content, privateAccount = false) {
+  return {
+    role,
+    content: privateAccount ? 'Account details were shown privately in Skillomate.' : compactText(content, 4000),
+    ...(privateAccount ? { privateAccount: true } : {}),
+    createdAt: Date.now(),
+  };
+}
+
+async function loadTutorState(req, courseId) {
+  const userId = req.compatAuth?.userId;
+  if (!userId) return null;
+  if (typeof AiTutorSession.findOne !== 'function') return null;
+  const course = mongoose.Types.ObjectId.isValid(courseId) ? courseId : null;
+  const saved = await AiTutorSession.findOne({ user: userId, course })
+    .select('activeCourseId currentTopic currentIntent lastWorkflow lastTemplateId productContext courseContext conversationId messages')
+    .lean()
+    .catch(() => null);
+  const incoming=compactText(req.body?.conversationId || req.body?.conversation_id,120);
+  return incoming && saved?.conversationId && incoming!==saved.conversationId ? null : saved;
+}
+
+async function persistTutorChat(req, courseId, history, message, reply, state = {}) {
+  const userId = req.compatAuth?.userId;
+  if (!userId) return;
+  const course = mongoose.Types.ObjectId.isValid(courseId) ? courseId : null;
+  const conversationId = compactText(req.body?.conversationId || req.body?.conversation_id, 120);
+  const messages = [
+    ...sanitizeHistory(history).map((item) => aiMessageRecord(item.role, item.content)),
+    aiMessageRecord('user', message),
+    aiMessageRecord('assistant', reply, state.privateAccount),
+  ].filter((item) => item.content).slice(-40);
+  await AiTutorSession.findOneAndUpdate(
+    { user: userId, course },
+    {
+      user: userId,
+      course,
+      conversationId,
+      activeCourseId: compactText(state.activeCourseId, 120),
+      currentTopic: compactText(state.currentTopic, 80),
+      currentIntent: compactText(state.currentIntent, 80),
+      lastWorkflow: compactText(state.lastWorkflow, 120),
+      lastTemplateId: compactText(state.lastTemplateId, 160),
+      ...(state.productContext ? { productContext: state.productContext } : {}),
+      ...(state.courseContext ? {courseContext:state.courseContext} : {}),
+      messages,
+      lastUpdatedAt: new Date(),
+    },
+    { new: true, upsert: true, runValidators: true, setDefaultsOnInsert: true }
+  );
+}
+
+function aiDebugPayload({ req, requestedCourseId, resolvedCourseId, state, knowledge, selectedTemplateId, provider }) {
+  const chunks = Array.isArray(knowledge?.debugChunks) ? knowledge.debugChunks : [];
+  return {
+    conversation_id: compactText(req.body?.conversationId || req.body?.conversation_id, 120),
+    request_active_course_id: requestedCourseId || '',
+    resolved_active_course_id: knowledge?.activeCourse?.id || resolvedCourseId || '',
+    current_topic: state?.currentTopic || '',
+    current_intent: state?.currentIntent || '',
+    rewritten_retrieval_query: knowledge?.retrievalQuery || compactText(req.body?.message, 220),
+    retrieved_chunk_ids: chunks.map(chunk => chunk.chunkId || `${chunk.courseSlug || chunk.courseId}:${chunk.section}`).slice(0, 8),
+    retrieved_chunk_hashes: chunks.map(chunk => chunk.contentHash || ''),
+    retrieved_source_hashes: [...new Set(chunks.map(chunk => chunk.sourceHash).filter(Boolean))],
+    retrieved_translation_hashes: chunks.map(chunk => chunk.translationHash || ''),
+    retrieved_course_ids: [...new Set(chunks.map(chunk => chunk.courseId).filter(Boolean))],
+    retrieved_course_names: [...new Set(chunks.map(chunk => chunk.courseName).filter(Boolean))],
+    scores_ranks: chunks.map(chunk => ({ rank: chunk.rank, score: Number(chunk.score || 0).toFixed(4), course_id: chunk.courseId, section: chunk.section })).slice(0, 8),
+    selected_exact_prompt_template_id: selectedTemplateId || '',
+    provider_model_path: provider === 'fal-openrouter' ? 'fal-openrouter' : provider,
+  };
+}
+
+function logAiDebug(payload) {
+  console.info('[nex-ai-debug]', JSON.stringify(payload));
+}
 
 function aiRateLimit(req, res, next) {
   const key = String(req.compatAuth?.userId || req.ip);
@@ -32,35 +144,16 @@ function aiRateLimit(req, res, next) {
   return next();
 }
 
-router.get('/consent', requireCompatibleAuth({ userProjection: AI_USER_PROJECTION }), (req, res) => {
+router.get('/consent', requireCompatibleAuth(), async (req, res) => {
   res.set('Cache-Control', 'no-store');
-  res.json({
-    granted: consentIsCurrent(req.compatUser),
-    policyVersion: AI_CONSENT_POLICY_VERSION,
-    providerVersion: AI_PROVIDER_VERSION,
-    providerNames: PROVIDER_NAMES,
-    decidedAt: req.compatUser.aiConsentDecidedAt || null,
-    transmittedData: ['your question', 'up to 12 recent chat messages', 'relevant course and lesson context'],
-  });
+  try { res.json(await readConsent(req.compatAuth.userId)); }
+  catch (error) { consentFailure(res, error); }
 });
 
-router.put('/consent', requireCompatibleAuth({ userProjection: AI_USER_PROJECTION }), async (req, res) => {
-  if (typeof req.body?.granted !== 'boolean') return res.status(400).json({ error: 'Choose a valid AI data preference.' });
-  const decision = {
-    aiConsentGranted: req.body.granted,
-    aiConsentPolicyVersion: AI_CONSENT_POLICY_VERSION,
-    aiConsentProviderVersion: AI_PROVIDER_VERSION,
-    aiConsentDecidedAt: new Date(),
-  };
-  await User.updateOne({ _id: req.compatAuth.userId }, { $set: decision });
+router.put('/consent', requireCompatibleAuth(), async (req, res) => {
   res.set('Cache-Control', 'no-store');
-  res.json({
-    granted: req.body.granted,
-    policyVersion: AI_CONSENT_POLICY_VERSION,
-    providerVersion: AI_PROVIDER_VERSION,
-    providerNames: PROVIDER_NAMES,
-    decidedAt: decision.aiConsentDecidedAt,
-  });
+  try { res.json(await saveConsent(req.compatAuth.userId, req.body)); }
+  catch (error) { consentFailure(res, error); }
 });
 
 router.delete('/history', requireCompatibleAuth({ userProjection: AI_USER_PROJECTION }), async (req, res) => {
@@ -115,6 +208,9 @@ router.get('/courses', requireCompatibleAuth(), async (_req, res) => {
 });
 
 async function handleTutorChat(req, res) {
+  // Shared with the legacy /course-ai/chat route: never trust client consent flags.
+  try { await requireAiConsent(req.compatAuth?.userId); }
+  catch (error) { return consentFailure(res, error); }
   try {
     const inputCheck = checkAiInput(req.body?.message);
     if (!inputCheck.ok && !inputCheck.blocked) {
@@ -123,17 +219,29 @@ async function handleTutorChat(req, res) {
     const message = inputCheck.message || '';
     const pagePath = compactText(req.body.pagePath, 160).split(/[?#]/)[0];
     const assistantName = compactText(req.body.assistantName, 80);
-    const courseId = compactText(req.body.courseId, 120);
+    const requestedCourseId = compactText(
+      req.body.courseId
+      || req.body.activeCourseId
+      || req.body.active_course_id
+      || req.body.activeCourse?._id
+      || req.body.activeCourse?.id
+      || req.body.activeCourse?.slug,
+      120
+    );
     const lessonId = compactText(req.body.lessonId, 120);
-    const history = sanitizeHistory(req.body.history);
+    let history = sanitizeHistory(req.body.history);
+    const savedState = await loadTutorState(req, resolveRequestedCourseScope({courseId:requestedCourseId}));
+    const courseId = resolveRequestedCourseScope({
+      courseId: req.body.courseId,
+      activeCourseId: req.body.activeCourseId || req.body.active_course_id,
+      activeCourse: req.body.activeCourse,
+      message,
+      history,
+      savedState,
+    });
 
-    if (FAL_API_KEY && !consentIsCurrent(req.compatUser)) {
-      return res.status(403).json({
-        error: 'Allow third-party AI processing before using Nex AI.',
-        code: 'AI_CONSENT_REQUIRED',
-        policyVersion: AI_CONSENT_POLICY_VERSION,
-      });
-    }
+    const incomingHistoryLength=history.length;
+    let historyRestored=false;
 
     if (inputCheck.blocked) {
       return res.json({
@@ -142,40 +250,216 @@ async function handleTutorChat(req, res) {
         messageId: crypto.randomUUID(),
         provider: 'safety-filter',
         sources: [],
+        outcome: { type: 'local_rule', liveModelAnswer: false, providerStatus: 'not_requested' },
       });
     }
 
     let provider = 'built-in-course-guide';
     let reply;
     let knowledge;
-    if (FAL_API_KEY) {
+    let selectedTemplateId = '';
+    let state = null;
+    let providerDiagnostics = { status: FAL_API_KEY ? 'not_requested' : 'not_configured', attempts: [] };
+    let responseIssue = null;
+    let validationRepairDiagnostics=null;
+    let taskAssessment=null;
+    let failureStatus = null;
+    const learnerContext = await loadLearnerContext(req.compatUser);
+    // Resolve server-owned course context before disambiguating overlapping account words.
+    const chooseDirectReply = () => {
+      const billingOptions = { history: knowledge?.conversationHistory || history };
+      const billingIntent = classifyBillingIntent(message, billingOptions);
+      const domain=packFor(knowledge?.activeCourse)
+        ? (/\bSkillomate\b.*\b(?:plan|subscription|billing|refund|login|account)\b/i.test(message) ? 'platform' : 'course')
+        : isProductKnowledge(knowledge)?productCourseDomain(message):'';
+      if(!billingIntent&&domain==='platform'&&!knowledge.materialsAvailable&&/inactive|expired|restore|access|भुगतान|एक्सेस/iu.test(message)){reply=productAccessReply(message,knowledge);provider='course-knowledge-rule';return;}
+      const language=isProductKnowledge(knowledge)?knowledge.productContext?.language:'';
+      const courseRequest = domain === 'course' && !billingIntent;
+      const learnerReply=courseRequest?'':learnerContextDirectReply(message,learnerContext,language,billingOptions);
+      const planReply=courseRequest?'':skillomatePlanDirectReply(message,language,billingOptions);
+      const platformReply=courseRequest?'':skillomatePlatformDirectReply(message,language,billingOptions);
+      if(learnerReply){provider='skillomate-learner-facts';reply=learnerReply;}
+      else if(platformReply){provider=platformReply===planReply?'skillomate-plan-facts':'skillomate-platform-facts';reply=platformReply;}
+    };
+    if(!FAL_API_KEY&&!courseId)chooseDirectReply();
+    if (FAL_API_KEY || courseId) {
       try {
-        knowledge = await buildContext(req.compatUser, courseId, message, history, { lessonId });
-        reply = await callFalOpenRouter({ context: knowledge.context, message, pagePath, assistantName, history });
-        provider = 'fal-openrouter';
+        if (!reply) knowledge = await buildContext(req.compatUser, courseId, message, history, { lessonId, learnerContext, savedState, conversationId:compactText(req.body?.conversationId||req.body?.conversation_id,120) });
+        chooseDirectReply();
+        if(Array.isArray(knowledge?.conversationHistory)){
+          history=knowledge.conversationHistory;
+          historyRestored=!incomingHistoryLength && Boolean(history.length);
+        }
+        if (!reply) {
+          reply = selectedLessonSummary({ message, knowledge });
+          if (reply) selectedTemplateId = 'selected-lesson-summary';
+        }
+        const packRule = !reply && packDirectReply({message,history,knowledge});
+        if (packRule) { reply = packRule.reply; selectedTemplateId = packRule.templateId; }
+        const productRule = !reply && productTutorReply({ message, history, knowledge });
+        if (productRule) { reply = productRule.reply; selectedTemplateId = productRule.templateId; }
+        if (!reply && knowledge?.materialsAvailable) reply = aiFilmmakingDirectReply({ message, courseId, knowledge, history });
+        if (reply) {
+          if (!provider.startsWith('skillomate-')) provider = 'course-knowledge-rule';
+          selectedTemplateId ||= aiFilmmakingTemplateIdForReply(reply);
+        } else if (FAL_API_KEY) {
+          const generationStarted=Date.now();
+          reply = await callConsentedProvider(req, { context: knowledge.context+(knowledge.requestPlan?'\nTransient learner request plan (not course facts): '+JSON.stringify(knowledge.requestPlan):''), message, pagePath, assistantName, history, language:knowledge?.courseContext?.language || knowledge?.productContext?.language,
+            responseContract:knowledge.responseContract || null,
+            courseScope:{activeCourse:knowledge?.activeCourse ? {_id:knowledge.activeCourse.id,slug:knowledge.activeCourse.slug}:null,includeMaterials:Boolean(knowledge?.materialsAvailable)},
+            onDiagnostics: value => { providerDiagnostics = value; } });
+          provider = 'fal-openrouter';
+          if (knowledge.responseContract) {
+            const original = assessTaskResponse({reply,knowledge});
+            let candidate = original;
+            let repairAttempted = false;
+            if (candidate.needsRepair && Date.now()-generationStarted < 24800) {
+              repairAttempted = true;
+              try {
+                const repaired = await callConsentedProvider(req, {context:knowledge.context,message,pagePath,assistantName,history,
+                  responseContract:knowledge.responseContract, language:knowledge.responseContract.language,
+                  courseScope:{activeCourse:{_id:knowledge.activeCourse.id,slug:knowledge.activeCourse.slug},includeMaterials:Boolean(knowledge.materialsAvailable)},
+                  totalTimeoutMs:Math.max(1,25000-(Date.now()-generationStarted)),maxAttempts:1,
+                  repair:{kind:'task',originalAnswer:reply,issues:original.issues},
+                  onDiagnostics:value=>{validationRepairDiagnostics=value;}});
+                candidate = assessTaskResponse({reply:repaired,knowledge});
+              } catch (error) {
+                if (error.code === 'COURSE_KNOWLEDGE_SCOPE_VIOLATION') throw error;
+                // The adapter preserves approval/budget errors and does not retry
+                // this repair. Never present an unsafe initial draft as repaired.
+              }
+            }
+            let final = candidate.needsRepair ? candidate : assessTaskResponse({reply:candidate.answer,knowledge});
+            if (!final.needsRepair && final.edits.length) final = assessTaskResponse({reply:final.answer,knowledge});
+            const incomplete = final.needsRepair || final.issues.length>0;
+            const repairBlocked = /approval|budget_exhausted|scope_denied|expired|closed/iu.test(validationRepairDiagnostics?.status || '');
+            const repairDetail = repairBlocked ? knowledge.responseContract.language === 'english'
+              ? 'The correction could not run because provider approval or the remaining attempt budget blocked it.'
+              : knowledge.responseContract.language === 'hindi' ? 'प्रदाता की अनुमति या बचे हुए प्रयासों की सीमा के कारण सुधार नहीं चल पाया।'
+                : 'Provider approval ya bache hue attempts ki limit ki wajah se correction nahi chal paya.' : '';
+            reply = incomplete ? taskLimitation(knowledge.responseContract,repairDetail) : final.answer;
+            responseIssue = original.issues.length || repairAttempted ? knowledge.responseContract.domain === 'cartoon-series'
+              ? 'course_cartoon_task_preserving_correction' : 'course_business_task_preserving_correction' : null;
+            if (responseIssue) provider = 'course-response-policy';
+            taskAssessment = {task:knowledge.responseContract.task,format:knowledge.responseContract.format,
+              rawIssues:original.issues,finalIssues:final.issues,repairAttempted,
+              delivery:incomplete?'relevant_limitation':repairAttempted?'repaired':original.edits.length?'deterministic_edit':'original'};
+          } else {
+          let validation = validateProductReply({ reply, message, history, knowledge });
+          // One repair attempt shares the initial 25-second total budget. Failed
+          // translation never silently becomes an unrelated FAQ or a live answer.
+          if(validation.repairRequest && Date.now()-generationStarted<24800){
+            try {
+              const repaired=await callConsentedProvider(req, {context:knowledge.context,message,pagePath,assistantName,history,
+                courseScope:{activeCourse:knowledge?.activeCourse ? {_id:knowledge.activeCourse.id,slug:knowledge.activeCourse.slug}:null,includeMaterials:Boolean(knowledge?.materialsAvailable)},
+                totalTimeoutMs:Math.max(1,25000-(Date.now()-generationStarted)),maxAttempts:1,repair:validation.repairRequest,language:validation.repairRequest.language,
+                onDiagnostics:value=>{validationRepairDiagnostics=value;}});
+              const checked=validateProductReply({reply:repaired,message,history,knowledge});
+              if(!checked.repairRequest)validation={...checked,issue:checked.issue||('response_'+validation.repairRequest.kind+'_repaired')};
+            }catch(error){
+              if(error.code==='COURSE_KNOWLEDGE_SCOPE_VIOLATION')throw error;
+              /* Keep the safe content-preserving unavailable-translation response. */
+            }
+          }
+          reply = validation.reply;
+          responseIssue = validation.issue;
+          let packValidation = validatePackReply({reply,knowledge});
+          if (packValidation.repairRequest?.kind === 'grounding') {
+            const original = packValidation;
+            let repairAttempted = false;
+            // Same adapter, deadline, authorization and accounting as the existing
+            // correction path; this course may use at most one repair, no retries.
+            if (!validationRepairDiagnostics && Date.now()-generationStarted < 24800) {
+              repairAttempted = true;
+              try {
+                const repaired = await callConsentedProvider(req, {context:knowledge.context,message,pagePath,assistantName,history,
+                  courseScope:{activeCourse:{_id:knowledge.activeCourse.id,slug:knowledge.activeCourse.slug},includeMaterials:Boolean(knowledge.materialsAvailable)},
+                  totalTimeoutMs:Math.max(1,25000-(Date.now()-generationStarted)),maxAttempts:1,
+                  repair:original.repairRequest,language:original.repairRequest.language,
+                  onDiagnostics:value=>{validationRepairDiagnostics=value;}});
+                const checked = validatePackReply({reply:repaired,knowledge});
+                const numberedItems = value => [...String(value).matchAll(/^\s*\d+[.)]\s+/gmu)].length;
+                const originalCount = numberedItems(original.repairRequest.originalAnswer);
+                const preservesCount = !originalCount || numberedItems(repaired) === originalCount;
+                if (!checked.issue && preservesCount) packValidation = {...checked,issue:original.issue};
+              } catch (error) {
+                if (error.code === 'COURSE_KNOWLEDGE_SCOPE_VIOLATION') throw error;
+              }
+            }
+            // If repair fails or is unsafe, keep useful sections of the original
+            // draft with only its unsupported clauses replaced by placeholders.
+            const final = validatePackReply({reply:packValidation.reply,knowledge});
+            packValidation = {...final,issue:original.issue};
+            taskAssessment = {task:'creative_deliverable',format:'hooks',rawIssues:original.assessment.issues,
+              finalIssues:final.assessment?.issues || [],repairAttempted,
+              delivery:packValidation.reply===original.reply?'deterministic_edit':'repaired'};
+          }
+          reply = packValidation.reply;
+          responseIssue ||= packValidation.issue;
+          if (responseIssue) provider = 'course-response-policy';
+          }
+        }
       } catch (error) {
-        console.warn(`Nex AI provider unavailable; using built-in course guide (${error.name || 'provider-error'})`);
+        if(error.code==='COURSE_KNOWLEDGE_SCOPE_VIOLATION')throw error;
+        failureStatus = error.diagnostics?.status || 'context_error';
+        providerDiagnostics = error.diagnostics || { status: failureStatus, attempts: [] };
+        reply = null;
+        console.warn(`Nex AI unavailable (${failureStatus})`);
       }
     }
 
-    if (!reply) {
+    if (!reply && !failureStatus) {
       provider = 'built-in-course-guide';
-      if (!knowledge && courseId && lessonId) knowledge = await buildContext(req.compatUser, courseId, message, history, { lessonId });
-      reply = await builtInCourseGuide({
-        user: req.compatUser,
-        message,
-        courseId,
-        knowledge,
+      if (!knowledge && courseId && lessonId) knowledge = await buildContext(req.compatUser, courseId, message, history, { lessonId, learnerContext, savedState, conversationId:compactText(req.body?.conversationId||req.body?.conversation_id,120) });
+      reply = knowledge?.materialsAvailable ? aiFilmmakingDirectReply({ message, courseId, knowledge, history }) : '';
+      if (reply) {
+        provider = 'course-knowledge-rule';
+        selectedTemplateId = aiFilmmakingTemplateIdForReply(reply);
+      } else {
+        reply = await builtInCourseGuide({
+          user: req.compatUser,
+          message,
+          courseId,
+          knowledge,
+          history,
+        });
+        if (reply) provider = 'course-catalog-rule';
+      }
+    }
+    if (!reply) {
+      // Provider availability must not discard learner-supplied product facts.
+      // Context has already passed course access checks; an empty reply saves
+      // the user turn without recording an assistant answer that never existed.
+      if (knowledge?.materialsAvailable && isProductKnowledge(knowledge)) {
+        await requireAiConsent(req.compatAuth?.userId);
+        state = resolveConversationState({ message, history, knowledge, savedState });
+        await persistTutorChat(req, courseId, history, message, '', state).catch(() => {});
+      }
+      const status = failureStatus || providerDiagnostics.status;
+      const debugPayload = aiDebugPayload({ req, requestedCourseId, resolvedCourseId: courseId, knowledge, state, selectedTemplateId, provider: 'unavailable' });
+      logAiDebug(debugPayload);
+      return res.status(status === 'timeout' ? 504 : 503).json({ ...tutorUnavailable(status, message),
+        messageId: crypto.randomUUID(), provider: 'unavailable',
+        ...(req.body?.debugAi ? { debug: { ...debugPayload, history_restored: historyRestored, provider: providerDiagnostics } } : {}),
       });
     }
     reply = sanitizeAiOutput(cleanLearnerReply(String(reply || '').trim().slice(0, 6000))) || OUT_OF_SCOPE_REPLY;
+    state = resolveConversationState({ message, history, knowledge, savedState, selectedTemplateId, reply });
+    const debugPayload = aiDebugPayload({ req, requestedCourseId, resolvedCourseId: courseId, state, knowledge, selectedTemplateId, provider });
+    logAiDebug(debugPayload);
+    await persistTutorChat(req, courseId, history, message, reply, { ...state, privateAccount: provider === 'skillomate-learner-facts' }).catch(() => {});
     const sources = [];
-    res.json({ answer: reply, reply, provider, sources, messageId: crypto.randomUUID(),
-      notice: null,
+    res.json({ answer: reply, reply, provider, sources, privateAccount: provider === 'skillomate-learner-facts', messageId: crypto.randomUUID(),
+      notice: provider === 'built-in-course-guide' && isProductKnowledge(knowledge) ? productFallbackNotice(message) : null,
+      outcome: { type: provider === 'fal-openrouter' ? 'live_model' : provider === 'built-in-course-guide' ? 'provider_fallback' : responseIssue ? 'validated_local_replacement' : 'local_rule',
+        liveModelAnswer: provider === 'fal-openrouter', providerStatus: providerDiagnostics.status, responseIssue,
+        ...(taskAssessment?.repairAttempted ? {correctionStatus:validationRepairDiagnostics?.status || 'not_completed',correctionDelivered:taskAssessment.delivery==='repaired'} : {}) },
       knowledge: knowledge?.materialsAvailable ? 'course-materials' : 'course-overviews',
+      ...(req.body?.debugAi ? { debug: { ...debugPayload, response_selection:knowledge?.responseSelection||null, history_restored:historyRestored, provider: providerDiagnostics, validation_repair:validationRepairDiagnostics, task_assessment:taskAssessment } } : {}),
     });
   } catch (error) {
-    res.status(502).json({ error: 'AI is unavailable right now. Please try again.' });
+    if (error.code === 'AI_CONSENT_REQUIRED') return consentFailure(res, error);
+    res.status(502).json(tutorUnavailable(error.code === 'COURSE_KNOWLEDGE_SCOPE_VIOLATION' ? error.code : 'context_error', req.body?.message));
   }
 }
 

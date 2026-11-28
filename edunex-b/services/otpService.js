@@ -10,6 +10,7 @@ const MSG91_BASE_URL = String(process.env.MSG91_BASE_URL || 'https://control.msg
 const OTP_PROVIDER = String(process.env.OTP_PROVIDER || process.env.OTP_DELIVERY_PROVIDER || (isProduction ? 'msg91' : 'demo'))
   .trim()
   .toLowerCase();
+const MSG91_REQUEST_TIMEOUT_MS = Math.max(5000, Math.min(Number(process.env.MSG91_REQUEST_TIMEOUT_MS || 25000), 60000));
 
 function shouldUseDevelopmentOtp() {
   return !isProduction && ['development', 'dev', 'demo', 'mock', 'temp', 'temporary'].includes(OTP_PROVIDER);
@@ -107,7 +108,7 @@ function msg91JsonRequest(url, options = {}) {
       });
     });
 
-    request.setTimeout(10000, () => request.destroy(new Error('OTP provider timed out. Please try again.')));
+    request.setTimeout(MSG91_REQUEST_TIMEOUT_MS, () => request.destroy(new Error('OTP provider timed out. Please try again.')));
     request.on('error', reject);
     if (options.body !== undefined) {
       request.write(options.body);
@@ -233,14 +234,12 @@ async function reserveDelivery(mobileNumber, resend = false) {
     const current = await OtpAttempt.findById(mobile);
     if (!current || current.expiresAt <= now) return { ok: false, error: 'Request a new OTP first.' };
   }
-  try {
-    const record = await OtpAttempt.findOneAndUpdate({ _id: mobile, $or: [{ nextSendAt: { $lte: now } }, { nextSendAt: { $exists: false } }] },
-      { $set: { nextSendAt: new Date(Date.now() + 60000), expiresAt: new Date(Date.now() + OTP_TTL_MS), attempts: 0, generation } }, { upsert: true, new: true });
-    return { ok: true, record };
-  } catch (error) {
-    if (error.code === 11000) return { ok: false, error: 'Please wait 60 seconds before requesting another OTP.' };
-    throw error;
-  }
+  const record = await OtpAttempt.findOneAndUpdate(
+    { _id: mobile },
+    { $set: { nextSendAt: now, expiresAt: new Date(Date.now() + OTP_TTL_MS), attempts: 0, generation } },
+    { upsert: true, new: true }
+  );
+  return { ok: true, record };
 }
 
 async function sendMobileOtp(mobileNumber, options = {}) {
@@ -256,12 +255,12 @@ async function sendMobileOtp(mobileNumber, options = {}) {
     return { ok: true, provider: 'development', devOtp: otp };
   }
   if (OTP_PROVIDER !== 'msg91') return { ok: false, error: 'Unsupported OTP provider configuration.' };
-  const reservation = await reserveDelivery(mobileNumber);
+  const reservation = await reserveDelivery(mobileNumber, false);
   if (!reservation.ok) return reservation;
   return sendMsg91Otp(mobileNumber);
 }
 
-async function resendMobileOtp(mobileNumber) {
+async function resendMobileOtp(mobileNumber, options = {}) {
   if (shouldUseDevelopmentOtp()) return sendMobileOtp(mobileNumber);
   if (OTP_PROVIDER !== 'msg91' || !process.env.MSG91_AUTH_KEY) return { ok: false, error: 'MSG91 is not configured.' };
   const mobile = normalizeMobileForMsg91(mobileNumber);
@@ -297,6 +296,7 @@ async function verifyMobileOtp(mobileNumber, otp) {
 
 module.exports = {
   OTP_LENGTH,
+  MSG91_REQUEST_TIMEOUT_MS,
   normalizeMobileNumber,
   normalizeMobileForMsg91,
   sendMobileOtp,
