@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const vm = require('node:vm');
 const path = require('node:path');
 const { validSignature, createPayload, entitlement, validateTrialSchedule } = require('../services/razorpayService');
-const { hasTrialHistoryMarker, hasUsedIntroTrial } = require('../services/trialEligibility');
+const { hasTrialHistoryMarker, hasSubscriptionHistoryMarker, hasUsedIntroTrial } = require('../services/trialEligibility');
 const { resolveSubscriptionAccess } = require('../services/subscriptionAccess');
 const { activeCourseEntitlements } = require('../services/courseAccess');
 const now = Date.now();
@@ -60,11 +60,28 @@ test('cancelling auto-renew keeps the already-paid trial until it expires', () =
   assert.equal(entitlement(billing, { status: 'cancelled' }, [trial], now).status, 'trial');
   assert.notEqual(entitlement(billing, { status: 'cancelled' }, [trial], now + 86400001).status, 'trial');
 });
-test('the introductory trial is permanently marked as used by account history or a paid trial order', async () => {
+test('the introductory price is permanently blocked by prior subscription or paid access history', async () => {
   assert.equal(hasTrialHistoryMarker({ trialStartedAt: new Date(now) }), true);
   assert.equal(hasTrialHistoryMarker({ status: 'expired' }, { subscriptionStatus: '1rs trial' }), true);
-  assert.equal(await hasUsedIntroTrial('learner', { status: 'expired' }, {}, { exists: async query => query.orderType === 'trial_charge' && query.status === 'paid' }), true);
-  assert.equal(await hasUsedIntroTrial('learner', { status: 'expired' }, {}, { exists: async () => null }), false);
+  assert.equal(hasSubscriptionHistoryMarker({ status: 'expired', subscriptionType: 'monthly' }), true);
+  assert.equal(hasSubscriptionHistoryMarker(null, { subscriptionStatus: 'expired' }), true);
+  assert.equal(hasSubscriptionHistoryMarker(null, { subscriptionStatus: 'none' }), false);
+  assert.equal(await hasUsedIntroTrial('learner', { status: 'expired' }, {}, { exists: async () => null }), true);
+
+  let paidHistoryQuery;
+  const paidHistory = {
+    exists: async query => {
+      paidHistoryQuery = query;
+      return true;
+    },
+  };
+  assert.equal(await hasUsedIntroTrial('learner', null, { subscriptionStatus: 'none' }, paidHistory), true);
+  assert.deepEqual(paidHistoryQuery, {
+    user: 'learner',
+    orderType: { $in: ['trial_charge', 'mandate_setup', 'subscription_charge', 'one_time_access'] },
+    status: 'paid',
+  });
+  assert.equal(await hasUsedIntroTrial('new-learner', null, { subscriptionStatus: 'none' }, { exists: async () => null }), false);
 });
 test('renewal requires a paid current-period invoice; stale events cannot extend access', () => {
   assert.equal(entitlement(billing, { status: 'active' }, [], now).status, 'expired');
