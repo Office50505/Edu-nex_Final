@@ -22,6 +22,7 @@ fake_ssh="$self_test_directory/fake-ssh.sh"
 fake_aws="$self_test_directory/fake-aws.sh"
 ssh_calls="$self_test_directory/ssh-calls.log"
 aws_calls="$self_test_directory/aws-calls.log"
+ssm_parameters="$self_test_directory/ssm-parameters.json"
 touch "$fake_key"
 chmod 600 "$fake_key"
 printf '#!/usr/bin/env bash\n# SKILLOMATE_SSM_DEPLOY_CONTRACT_V1\n# SKILLOMATE_BACKEND_ONLY_DEPLOY_CONTRACT_V1\nexit 0\n' >"$fake_remote_deployer"
@@ -72,6 +73,29 @@ JSON
     if test "${FAKE_UNHEALTHY_INSTANCE:-}" = i-002; then state=unhealthy; fi
     printf '{"TargetHealthDescriptions":[{"Target":{"Id":"i-001"},"TargetHealth":{"State":"healthy"}},{"Target":{"Id":"i-002"},"TargetHealth":{"State":"%s"}},{"Target":{"Id":"i-003"},"TargetHealth":{"State":"healthy"}}]}\n' "$state"
     ;;
+  *'ssm get-connection-status'*)
+    printf '%s\n' '{"Status":"connected"}'
+    ;;
+  *'ssm send-command'*)
+    previous=""
+    for argument in "$@"; do
+      if [[ "$argument" == file://* ]] && test "$previous" = --parameters; then
+        cp "${argument#file://}" "$FAKE_SSM_PARAMETERS"
+      fi
+      previous=$argument
+    done
+    printf '%s\n' '{"Command":{"CommandId":"11111111-1111-1111-1111-111111111111"}}'
+    ;;
+  *'ssm get-command-invocation'*)
+    if grep -q 'rev-parse origin/main' "$FAKE_SSM_PARAMETERS"; then
+      output=$FAKE_TARGET_COMMIT
+    elif grep -q 'skillomate-deploy-' "$FAKE_SSM_PARAMETERS"; then
+      output='DEPLOYMENT SUCCESS'
+    else
+      output=root
+    fi
+    printf '{"Status":"Success","ResponseCode":0,"StandardOutputContent":"%s\\n","StandardErrorContent":""}\n' "$output"
+    ;;
   *) echo "Unexpected AWS call: $*" >&2; exit 91 ;;
 esac
 FAKE_AWS
@@ -88,7 +112,10 @@ for argument in "$@"; do
   esac
 done
 printf '%s|%s\n' "$host" "$command" >>"$FAKE_SSH_CALLS"
-if test "$command" = true && test "${FAKE_SSH_BLOCK_HOST:-}" = "$host"; then exit 255; fi
+if test "$command" = true && test "${FAKE_SSH_BLOCK_HOST:-}" = "$host"; then
+  echo "ssh: connect to host $host port 22: Operation timed out" >&2
+  exit 255
+fi
 if [[ "$command" == *'rev-parse origin/main'* ]]; then
   printf '%s\n' "$FAKE_TARGET_COMMIT"
   exit 0
@@ -124,9 +151,11 @@ run_orchestrator() {
   env \
     FAKE_SSH_CALLS="$ssh_calls" \
     FAKE_AWS_CALLS="$aws_calls" \
+    FAKE_SSM_PARAMETERS="$ssm_parameters" \
     FAKE_TARGET_COMMIT="$TARGET_COMMIT" \
     FAKE_NEXT_COMMIT="$NEXT_COMMIT" \
     SKILLOMATE_SSH_COMMAND="$fake_ssh" \
+    SKILLOMATE_DEPLOY_TRANSPORT="${TEST_DEPLOY_TRANSPORT:-ssh}" \
     SKILLOMATE_AWS_COMMAND="$fake_aws" \
     SKILLOMATE_SSH_KEY="$fake_key" \
     SKILLOMATE_REMOTE_DEPLOY_SCRIPT="$fake_remote_deployer" \
@@ -154,6 +183,16 @@ if grep -q -- '--backend-only' "$ssh_calls"; then
   echo 'Default deployment unexpectedly selected backend-only mode.' >&2
   exit 1
 fi
+
+: >"$ssh_calls"
+: >"$aws_calls"
+ssm_output="$self_test_directory/ssm.out"
+TEST_DEPLOY_TRANSPORT=ssm run_orchestrator "$ssm_output" ssm
+grep -q '^ROLLING DEPLOYMENT COMPLETE$' "$ssm_output"
+grep -q '^transport=ssm$' "$ssm_output"
+test "$(grep -c 'ssm send-command' "$aws_calls")" -eq 7
+test "$(grep -c '^DEPLOY SUCCESS$' "$ssm_output")" -eq 3
+test ! -s "$ssh_calls"
 
 : >"$ssh_calls"
 backend_only_output="$self_test_directory/backend-only.out"
@@ -218,6 +257,10 @@ ssh_blocked_status=$?
 set -e
 test "$ssh_blocked_status" -eq 1
 grep -q 'SSH preflight failed' "$ssh_blocked_output"
+grep -q 'SSH reported:' "$ssh_blocked_output"
+grep -q 'port 22: Operation timed out' "$ssh_blocked_output"
+grep -q 'current public /32' "$ssh_blocked_output"
+grep -q 'Do not open SSH to 0.0.0.0/0' "$ssh_blocked_output"
 ! grep -q 'bash -s' "$ssh_calls"
 
 : >"$ssh_calls"

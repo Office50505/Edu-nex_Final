@@ -24,20 +24,40 @@ copied from a developer machine.
   capacity; no fixed instance IDs or addresses are used.
 - The target group is `skillomate-backend-tg`. The script verifies that it is
   attached to the ASG and that every candidate target is healthy.
-- The default SSH key is `$HOME/Downloads/Skillomate_Key.pem`; override it with
-  `SKILLOMATE_SSH_KEY=/absolute/path/to/key.pem` when needed.
+- The default transport is AWS Systems Manager Run Command. It does not depend
+  on a laptop IP address, inbound TCP/22, or a private key. Emergency SSH can
+  be selected explicitly with `SKILLOMATE_DEPLOY_TRANSPORT=ssh`; its default
+  key is `$HOME/Downloads/Skillomate_Key.pem` and can be overridden with
+  `SKILLOMATE_SSH_KEY=/absolute/path/to/key.pem`.
 
 The orchestrator uses a local atomic lock to prevent overlapping rolling
 deployments, requires the local SSM bootstrap and SSM-aware remote deployer,
 and pins one full `origin/main` SHA for the complete run. It uses read-only
 AWS CLI `describe` calls to get ASG membership, EC2 public addresses, and
-target health. It refuses a mixed or unstable ASG, missing public IPs,
-unreachable SSH, or an untrusted SSH host key before any deployment starts.
+target health. In the default mode it requires every instance to be connected
+to Systems Manager and executes a harmless identity command on every target
+before resolving or deploying a commit. It refuses a mixed or unstable ASG or
+an unavailable SSM target before any deployment starts. SSM commands execute
+one instance at a time and the existing ASG membership, target-health,
+rollback, and pinned-commit gates remain in force. Public IP addresses are not
+required in SSM mode.
+
+The EC2 instance profile used by the ASG launch template must include
+`AmazonSSMManagedInstanceCore`, and the `skillomate-deployer` user must have
+tag-restricted Run Command access. Those role and user permissions persist for
+future ASG replacement instances. The ASG propagates a dedicated
+`DeploymentFleet=skillomate` tag to every replacement instance; IAM uses that
+tag instead of fixed instance IDs or the reserved Auto Scaling system tag.
+The explicit emergency SSH mode refuses
+missing public IPs, unreachable SSH, and untrusted host keys; when SSH
+preflight fails it prints the underlying diagnostic. Never expose SSH to
+`0.0.0.0/0`.
 Before each instance it rechecks ASG membership, EC2 identity and address, and
 target health; after each instance it waits for the target to become healthy.
 It stops on any failure. The local machine needs AWS CLI credentials with
-read-only Auto Scaling, EC2, and ELBv2 describe permissions, plus Python 3
-and a trusted SSH host key for each current instance. Each EC2
+read-only Auto Scaling, EC2, and ELBv2 describe permissions, the scoped SSM
+permissions described above, and Python 3. Emergency SSH mode additionally
+needs the private key and a trusted SSH host key for each current instance. Each EC2
 script also uses `flock` to prevent per-host overlap. It requires the current
 commit to contain the tracked SSM bootstrap so rollback can remain in SSM mode.
 The EC2 script refuses
@@ -78,16 +98,14 @@ the wrapper stops before the next instance; the operator must investigate that
 instance and decide whether to run a separate rollback. The remote automatic
 rollback is triggered by failures inside the per-instance deployer.
 
-This SSH workflow changes in-service targets without draining them. For an
-ASG whose instances have no public IP or cannot accept SSH, use a versioned
+This rolling workflow changes in-service targets without draining them. For a
+future immutable deployment, use a versioned
 application artifact baked into a new launch template version, then an ASG
 Instance Refresh with target-group health checks, a conservative minimum
 healthy percentage, and automatic rollback. A reviewed SSM Run Command
-workflow can also run the existing per-instance deploy script one instance at
-a time, verifying each target before continuing. Either approach needs its own
-reviewed deployment procedure; this script intentionally stops rather than
-falling back to an unverified access path. An in-place Git deployment alone
-does not make replacement ASG instances boot into the deployed commit.
+workflow now runs the existing per-instance deploy script one instance at a
+time, verifying each target before continuing. An in-place Git deployment
+alone does not make replacement ASG instances boot into the deployed commit.
 
 Old fixed-IP servers should only be retired after confirming they are absent
 from the ASG and target group, DNS and load-balancer traffic no longer reaches
